@@ -116,35 +116,88 @@ def _round(v):
 # Engine
 # ---------------------------------------------------------------------------
 
-def find_pob_src(explicit: str | None = None) -> Path:
-    """Locate the `src` folder of a PathOfBuilding git checkout."""
+GAMES = ("poe1", "poe2")
+REPOS = {"poe1": "https://github.com/PathOfBuildingCommunity/PathOfBuilding",
+         "poe2": "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2"}
+GAME_NAMES = {"poe1": "Path of Exile", "poe2": "Path of Exile 2"}
+
+
+def detect_game(src: Path) -> str:
+    """Which game a PoB `src` folder is for: PoB for PoE2 says so in its manifest, and its
+    live target version is 0_x (PoE1's is 3_x)."""
+    manifest = src.parent / "manifest.xml"
+    try:
+        if manifest.is_file() and "PathOfBuilding-PoE2" in manifest.read_text(encoding="utf-8", errors="replace"):
+            return "poe2"
+    except OSError:
+        pass
+    try:
+        text = (src / "GameVersions.lua").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'liveTargetVersion\s*=\s*"(\d+)_', text)
+        if m and m.group(1) == "0":
+            return "poe2"
+    except OSError:
+        pass
+    return "poe1"
+
+
+def xml_game(xml: str) -> str:
+    """Which game an exported build is for (PoB for PoE2 writes <PathOfBuilding2>)."""
+    head = xml[:400]
+    return "poe2" if "<PathOfBuilding2" in head else "poe1"
+
+
+def _src_of(c: Path) -> tuple[Path | None, Path | None]:
+    """(source checkout src folder, installed copy) found at c, if any."""
+    installed = None
+    for d in (c / "src", c):
+        if (d / "_SimpleGraphic.def.lua").is_file() and (d / "Launch.lua").is_file():
+            return d.resolve(), None
+        if (d / "Launch.lua").is_file():
+            installed = d
+    return None, installed
+
+
+def find_pob_src(explicit: str | None = None, game: str | None = None) -> Path:
+    """Locate the `src` folder of a PathOfBuilding git checkout (for `game`, if given)."""
     candidates = []
     if explicit:
         candidates.append(Path(os.path.expanduser(explicit)))
-    if os.environ.get("POB_PATH"):
-        candidates.append(Path(os.path.expanduser(os.environ["POB_PATH"])))
-    candidates += [Path.home() / "PathOfBuilding", Path.home() / "src" / "PathOfBuilding"]
+    for env in (("POB2_PATH", "POB_PATH") if game == "poe2" else ("POB_PATH", "POB2_PATH")):
+        if os.environ.get(env):
+            candidates.append(Path(os.path.expanduser(os.environ[env])))
+    home = Path.home()
+    defaults = {"poe1": [home / "PathOfBuilding", home / "src" / "PathOfBuilding"],
+                "poe2": [home / "PathOfBuilding-PoE2", home / "src" / "PathOfBuilding-PoE2"]}
+    for g in ((game,) if game else GAMES):
+        candidates += defaults[g]
     installed_copy = None
     for c in candidates:
-        for d in (c / "src", c):
-            if (d / "_SimpleGraphic.def.lua").is_file() and (d / "Launch.lua").is_file():
-                return d.resolve()
-            if (d / "Launch.lua").is_file():
-                installed_copy = d
+        src, installed = _src_of(c)
+        if src and (game is None or detect_game(src) == game):
+            return src
+        installed_copy = installed_copy or installed
     hint = ""
     if installed_copy:
         hint = (f" Found {installed_copy}, but that looks like an installed copy of PoB, which lacks the "
                 "headless support files.")
+    g = game or "poe1"
+    env = "POB2_PATH (or --pob2-path)" if g == "poe2" else "POB_PATH (or --pob-path)"
     raise PobError(
-        "Could not find a Path of Building source checkout." + hint + " Clone it with "
-        "`git clone https://github.com/PathOfBuildingCommunity/PathOfBuilding` and set POB_PATH "
-        "(or --pob-path) to that folder."
+        f"Could not find a Path of Building source checkout for {GAME_NAMES[g]}." + hint
+        + f" Clone it with `git clone {REPOS[g]}` and set {env} to that folder."
     )
 
 
+# PoB opens files relative to its src folder while it runs, and a process has one working
+# directory: with an engine per game, every Lua call runs in its own folder, one at a time.
+_cwd_lock = threading.RLock()
+
+
 class PobEngine:
-    def __init__(self, pob_path: str | None = None):
+    def __init__(self, pob_path: str | None = None, game: str | None = None):
         self._pob_path = pob_path
+        self._game = game
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="pob-lua")
         self._lua = None
         self._call = None
@@ -156,9 +209,18 @@ class PobEngine:
     def _boot(self):
         from lupa import luajit21 as lupa_jit  # bundled LuaJIT 2.1
 
-        self.src = find_pob_src(self._pob_path)
-        log.info("Booting Path of Building from %s", self.src)
-        os.chdir(self.src)
+        self.src = find_pob_src(self._pob_path, self._game)
+        self._game = detect_game(self.src)
+        log.info("Booting Path of Building (%s) from %s", GAME_NAMES[self._game], self.src)
+        _cwd_lock.acquire()
+        try:
+            os.chdir(self.src)
+            self._boot_lua()
+        finally:
+            _cwd_lock.release()
+
+    def _boot_lua(self):
+        from lupa import luajit21 as lupa_jit  # bundled LuaJIT 2.1
         lua = lupa_jit.LuaRuntime(unpack_returned_tuples=True, encoding=None)
 
         def inflate(data):
@@ -180,7 +242,10 @@ class PobEngine:
     def _invoke(self, method: str, params: dict | None):
         if self._lua is None:
             self._boot()
-        raw = self._call(method.encode(), json.dumps(params or {}).encode("utf-8"))
+        with _cwd_lock:
+            if Path.cwd() != self.src:
+                os.chdir(self.src)
+            raw = self._call(method.encode(), json.dumps(params or {}).encode("utf-8"))
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
         res = json.loads(raw)
@@ -190,6 +255,14 @@ class PobEngine:
         return _round(res.get("result"))
 
     # -- public, thread-safe ------------------------------------------------------
+    @property
+    def game(self) -> str:
+        """"poe1" or "poe2" (found from the PoB folder; booting is not needed)."""
+        if self._game is None or self.src is None:
+            src = self.src or find_pob_src(self._pob_path, self._game)
+            self._game = detect_game(src)
+        return self._game
+
     def call(self, method: str, params: dict | None = None):
         return self._pool.submit(self._invoke, method, params).result()
 
@@ -198,6 +271,9 @@ class PobEngine:
 
     def load_build(self, source: str, name: str | None = None) -> dict:
         xml = resolve_build_input(source)
+        if xml_game(xml) != self.game:
+            raise PobError(f"This is a {GAME_NAMES[xml_game(xml)]} build, but this engine runs "
+                           f"Path of Building for {GAME_NAMES[self.game]}.")
         res = self.call("load_xml", {"xml": xml, "name": name or "Imported build"})
         self.loaded = True
         return res

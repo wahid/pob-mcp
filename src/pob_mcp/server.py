@@ -22,7 +22,7 @@ except ImportError:  # MCP Python SDK 1.x
 from pydantic import BaseModel, Field
 
 from . import library, online
-from .engine import PobEngine, PobError, encode_build_code, resolve_build_input
+from .engine import GAME_NAMES, GAMES, PobEngine, PobError, encode_build_code, resolve_build_input, xml_game
 
 log = logging.getLogger("pob_mcp")
 ORIG_CWD = Path.cwd()  # the engine chdirs into PoB's src folder
@@ -119,10 +119,34 @@ async def _run_with_progress(ctx, work):
     return box["result"]
 
 
+engines: dict[str, PobEngine] = {}   # one per game set up: "poe1", "poe2"
+
+
 def _engine() -> PobEngine:
     if engine is None:
         raise PobError("Engine not initialised")
     return engine
+
+
+def _use_game(game: str) -> PobEngine:
+    """Make `game`'s engine the one every tool works on (the build you loaded or started)."""
+    global engine, _pool
+    if engine is not None and engine.game == game:
+        return engine
+    e = engines.get(game)
+    if e is None:
+        try:
+            e = PobEngine(None, game)
+            e.game  # finds the checkout or raises with setup instructions
+        except PobError as exc:
+            raise PobError(f"{GAME_NAMES[game]} isn't set up: {exc}") from exc
+        engines[game] = e
+    if engine is not None and engine is not e:
+        _history.clear()
+        _source.clear()
+        _pool = None
+    engine = e
+    return e
 
 
 def _call(method: str, params: dict | None = None, need_build: bool = True) -> Any:
@@ -274,7 +298,8 @@ def load_build(source: str, name: str | None = None) -> dict:
     raw PoB XML, or a path to a .xml file (e.g. one from PoB's Builds folder).
     Returns class, ascendancy, level, main skill and points used.
     """
-    res = _engine().load_build(source, name)
+    xml = resolve_build_input(source)
+    res = _use_game(xml_game(xml)).load_build(xml, name)
     _history.clear()
     _source.clear()
     p = Path(os.path.expanduser(source.strip())) if len(source) < 1024 and not source.strip().startswith("<") else None
@@ -287,9 +312,12 @@ def load_build(source: str, name: str | None = None) -> dict:
 
 @mcp.tool()
 def new_build(ascendancy: str | None = None, class_name: str | None = None,
-              level: int | None = None) -> dict:
+              level: int | None = None, game: Literal["poe1", "poe2"] | None = None) -> dict:
     """Start an empty build, optionally with an ascendancy (which also sets the class),
     a class, and a character level. Returns the point budget for that level.
+
+    `game` picks Path of Exile ("poe1") or Path of Exile 2 ("poe2"); without it the game of the
+    current build is kept. Loading a build switches to its game automatically.
 
     Without `level`, PoB's auto-level mode is on: the level is estimated from the points
     allocated, so stats change with level as you add passives. Pass a level (e.g. 90) to
@@ -301,7 +329,7 @@ def new_build(ascendancy: str | None = None, class_name: str | None = None,
     passives/keystones -> auto_allocate_passives -> set_mastery -> get_warnings -> fix resists
     and attributes -> export_build.
     """
-    e = _engine()
+    e = _use_game(game) if game else _engine()
     res = e.call("new_build")
     e.loaded = True
     _history.clear()
@@ -1620,14 +1648,35 @@ def main():
     global engine
     ap = argparse.ArgumentParser(description="Path of Building MCP server")
     ap.add_argument("--pob-path", help="Path to a PathOfBuilding checkout (or set POB_PATH)")
+    ap.add_argument("--pob2-path", help="Path to a PathOfBuilding-PoE2 checkout (or set POB2_PATH)")
     ap.add_argument("--log-level", default=os.environ.get("POB_MCP_LOG", "INFO"))
     args = ap.parse_args()
 
     logging.basicConfig(level=args.log_level.upper(), stream=sys.stderr,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     _protect_stdout()
-    engine = PobEngine(args.pob_path)
+    # One engine per game that is set up; the first is the default until a build is loaded.
+    for path, env in ((args.pob_path, "POB_PATH"), (args.pob2_path, "POB2_PATH")):
+        path = path or os.environ.get(env)
+        if path:
+            try:
+                e = PobEngine(path)
+                engines.setdefault(e.game, e)
+            except PobError as exc:
+                log.warning("%s: %s", env, exc)
+    for game in GAMES:  # default checkout locations
+        if game not in engines:
+            try:
+                e = PobEngine(None, game)
+                e.game
+                engines[game] = e
+            except PobError:
+                pass
+    if not engines:
+        engines["poe1"] = PobEngine(args.pob_path)  # reports what to install on first use
+    engine = engines.get("poe1") or next(iter(engines.values()))
     engine.warm_up()  # boot PoB in the background (~5 s) while the client connects
+    log.info("Games set up: %s", ", ".join(GAME_NAMES[g] for g in engines) or "none")
     mcp.run("stdio")
 
 

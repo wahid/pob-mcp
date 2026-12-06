@@ -40,6 +40,10 @@ end
 -- `s ..= "x"`). Stock LuaJIT does not, so rewrite those lines on load.
 local raw_loadfile = loadfile
 local function fixCompound(src)
+	-- mid-line forms after a keyword: `then depth += 1 elseif`, `do line += 1 end`
+	for _, kw in ipairs({ "then", "do", "else" }) do
+		src = src:gsub("(%f[%w]" .. kw .. "%s+)([%a_][%w_%.]*)%s*([%+%-%*/])=%s*([%w_%.]+)", "%1%2 = %2 %3 (%4)")
+	end
 	return (src:gsub("([\n\r])([ \t]*)([%a_][%w_%.%[%]\"']*)[ \t]*(%.%.)=[ \t]*([^\n\r]+)", "%1%2%3 = %3 %4 (%5)")
 		:gsub("([\n\r])([ \t]*)([%a_][%w_%.%[%]\"']*)[ \t]*([%+%-%*/%%%^])=[ \t]*([^\n\r]+)", "%1%2%3 = %3 %4 (%5)"))
 end
@@ -50,13 +54,171 @@ local function readAll(name)
 	h:close()
 	return s
 end
+-- PoB for PoE2 also uses safe navigation (`a?.b`, `a?.[k]`), which stock LuaJIT lacks:
+-- rewrite it to `(a or {}).b` / `(a or {})[k]` outside string literals and comments.
+local function fixSafeNav(src)
+	local out, i, n = {}, 1, #src
+	local codeStart = 1
+	local function flushCode(upto)
+		if upto >= codeStart then
+			local code = src:sub(codeStart, upto)
+			code = code:gsub("([%a_][%w_%.]*)%?%.%[", "(%1 or {})[")
+			code = code:gsub("([%a_][%w_%.]*)%?%.([%a_])", "(%1 or {}).%2")
+			out[#out + 1] = code
+		end
+	end
+	while i <= n do
+		local c = src:sub(i, i)
+		local lit_end
+		if c == '"' or c == "'" then
+			local j = i + 1
+			while j <= n do
+				local d = src:sub(j, j)
+				if d == "\\" then j = j + 2
+				elseif d == c or d == "\n" then break
+				else j = j + 1 end
+			end
+			lit_end = j
+		elseif c == "[" and src:match("^%[=*%[", i) then
+			local eq = src:match("^%[(=*)%[", i)
+			local _, e = src:find("]" .. eq .. "]", i, true)
+			lit_end = e or n
+		elseif c == "-" and src:sub(i, i + 1) == "--" then
+			local eq = src:match("^%-%-%[(=*)%[", i)
+			if eq then
+				local _, e = src:find("]" .. eq .. "]", i, true)
+				lit_end = e or n
+			else
+				lit_end = (src:find("\n", i, true) or n + 1) - 1
+			end
+		end
+		if lit_end then
+			flushCode(i - 1)
+			out[#out + 1] = src:sub(i, lit_end)
+			i = lit_end + 1
+			codeStart = i
+		else
+			i = i + 1
+		end
+	end
+	flushCode(n)
+	return table.concat(out)
+end
+
+-- ...and `continue` inside loops: `goto __continue_N` with `::__continue_N::` placed just
+-- before the loop's closing `end` (LuaJIT allows jumping past locals to the end of a block).
+local function fixContinue(src)
+	local i, n = 1, #src
+	local stack, edits, counter = {}, {}, 0
+	local prevTok
+	while i <= n do
+		local c = src:sub(i, i)
+		if c:match("%s") then
+			i = i + 1
+		elseif c == "-" and src:sub(i, i + 1) == "--" then
+			local eq = src:match("^%-%-%[(=*)%[", i)
+			if eq then
+				local _, e = src:find("]" .. eq .. "]", i, true)
+				i = (e or n) + 1
+			else
+				i = (src:find("\n", i, true) or n) + 1
+			end
+		elseif c == '"' or c == "'" then
+			local j = i + 1
+			while j <= n do
+				local d = src:sub(j, j)
+				if d == "\\" then j = j + 2
+				elseif d == c or d == "\n" then break
+				else j = j + 1 end
+			end
+			i = j + 1
+			prevTok = "str"
+		elseif c == "[" and src:match("^%[=*%[", i) then
+			local eq = src:match("^%[(=*)%[", i)
+			local _, e = src:find("]" .. eq .. "]", i, true)
+			i = (e or n) + 1
+			prevTok = "str"
+		elseif c:match("[%a_]") then
+			local s0, e0 = src:find("^[%a_][%w_]*", i)
+			local word = src:sub(s0, e0)
+			-- `x.continue`, `::continue::` and an existing `goto continue` are not the keyword
+			local isField = prevTok == "." or prevTok == ":" or prevTok == "goto"
+			if not isField then
+				if word == "function" or word == "if" then
+					stack[#stack + 1] = { kind = word }
+				elseif word == "while" or word == "for" then
+					stack[#stack + 1] = { kind = "pending" }
+				elseif word == "do" then
+					local top = stack[#stack]
+					if top and top.kind == "pending" then top.kind = "loop" else stack[#stack + 1] = { kind = "do" } end
+				elseif word == "repeat" then
+					stack[#stack + 1] = { kind = "repeat" }
+				elseif word == "end" or word == "until" then
+					local top = table.remove(stack)
+					if top and top.label then
+						edits[#edits + 1] = { pos = s0, text = "::" .. top.label .. ":: " }
+					end
+				elseif word == "continue" and src:sub(e0 + 1):match("^%s*[^%s=]") ~= nil
+					and not src:sub(e0 + 1):match("^%s*=[^=]") then
+					local loop
+					for k = #stack, 1, -1 do
+						local b = stack[k]
+						if b.kind == "loop" or b.kind == "repeat" then loop = b break end
+						if b.kind == "function" then break end
+					end
+					if loop then
+						if not loop.label then counter = counter + 1 loop.label = "__continue_" .. counter end
+						edits[#edits + 1] = { pos = s0, len = #word, text = "goto " .. loop.label }
+					end
+				end
+			end
+			prevTok = word
+			i = e0 + 1
+		else
+			prevTok = c
+			i = i + 1
+		end
+	end
+	if #edits == 0 then return src end
+	table.sort(edits, function(a, b) return a.pos > b.pos end)
+	for _, ed in ipairs(edits) do
+		src = src:sub(1, ed.pos - 1) .. ed.text .. src:sub(ed.pos + (ed.len or 0))
+	end
+	return src
+end
+
+-- ...and short lambdas, `|a, b| -> expr`: `function(a, b) return expr end`. The expression
+-- runs to the first `,` `}` `)` `]` or line end at its own bracket depth.
+local function fixLambda(src)
+	return (src:gsub("|([%w_,%s]*)|%s*%->", function(args)
+		return "\0LAMBDA(" .. args .. ")\0"
+	end):gsub("%zLAMBDA%(([^)]*)%)%z([^\n]*)", function(args, rest)
+		local depth, cut = 0, #rest + 1
+		for k = 1, #rest do
+			local ch = rest:sub(k, k)
+			if ch == "(" or ch == "{" or ch == "[" then depth = depth + 1
+			elseif ch == ")" or ch == "}" or ch == "]" then
+				if depth == 0 then cut = k break end
+				depth = depth - 1
+			elseif ch == "," and depth == 0 then cut = k break end
+		end
+		return "function(" .. args .. ") return " .. rest:sub(1, cut - 1) .. " end" .. rest:sub(cut)
+	end))
+end
+
 local function loadFixed(name)
 	local src = readAll(name)
 	if not src then return nil end
 	src = "\n" .. src:gsub("^#[^\n]*", "")
 	local f = loadstring(src, "@" .. name)
 	if f then return f end
-	return loadstring(fixCompound(src), "@" .. name)
+	f = loadstring(fixCompound(src), "@" .. name)
+	if f then return f end
+	f = loadstring(fixCompound(fixSafeNav(src)), "@" .. name)
+	if f then return f end
+	local f3, err = loadstring(fixLambda(fixContinue(fixCompound(fixSafeNav(src)))), "@" .. name)
+	if not f3 then errprint("pob_mcp: could not load " .. name .. ": " .. tostring(err)) end
+	return f3
 end
 function loadfile(name, ...)
 	local f, err = raw_loadfile(name, ...)
@@ -265,12 +427,18 @@ local function pointBudget()
 	return math.min(level - 1, 99) + 23 + extra
 end
 
+-- which game this PoB is for (PoB for PoE2's live target version is 0_x)
+local function gameId()
+	return tostring(liveTargetVersion or ""):match("^0_") and "poe2" or "poe1"
+end
+
 local function info()
 	local build = B()
 	local spec = build.spec
 	local used, ascUsed = 0, 0
 	if spec then used, ascUsed = spec:CountAllocNodes() end
 	return {
+		game = gameId(),
 		name = build.buildName,
 		className = spec and spec.curClassName,
 		ascendancy = spec and spec.curAscendClassName,

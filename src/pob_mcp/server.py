@@ -149,6 +149,13 @@ def _use_game(game: str) -> PobEngine:
     return e
 
 
+def _only_poe1(feature: str, why: str = "") -> None:
+    """Refuse clearly when the current build is for a game that doesn't have `feature`."""
+    if engine is not None and engine.game != "poe1":
+        raise PobError(f"{feature} {why or 'is only available for Path of Exile 1 builds'}. "
+                       f"The current build is for {GAME_NAMES[engine.game]}.")
+
+
 def _call(method: str, params: dict | None = None, need_build: bool = True) -> Any:
     e = _engine()
     if need_build:
@@ -164,7 +171,7 @@ EditOp = Literal[
     # character
     "set_class", "set_ascendancy", "set_level",
     # passive tree
-    "allocate_node", "allocate_path", "deallocate_node", "set_mastery",
+    "allocate_node", "allocate_path", "deallocate_node", "set_mastery", "set_attribute",
     "add_tree_spec", "switch_tree_spec", "rename_tree_spec", "delete_tree_spec",
     "create_cluster_jewel", "anoint",
     "add_item_set", "switch_item_set", "rename_item_set", "delete_item_set",
@@ -193,6 +200,8 @@ class Edit(BaseModel):
         "find_routes) are allocated exactly as given, no automatic pathing; every node must connect "
         "to the tree or to another listed node. set_mastery: node (mastery name, e.g. 'Life Mastery') + "
         "effect (text fragment or effectId from list_mastery_effects). "
+        "set_attribute (PoE2): node, nodes or node='all' (allocated attribute nodes) + attribute "
+        "(Strength/Dexterity/Intelligence), + optional count to switch only that many. "
         "SKILLS  create_socket_group: gems (list, active skill first) + optional slot, label, set_main, "
         "include_in_full_dps, level, quality. delete_socket_group: group. "
         "add_gem: group + gem (+level, quality). remove_gem: group + gem or gem_index. "
@@ -233,6 +242,10 @@ class Edit(BaseModel):
     class_name: Optional[str] = Field(None, description="Class, e.g. 'Ranger' (see list_classes)")
     ascendancy: Optional[str] = Field(None, description="Ascendancy, e.g. 'Deadeye' (see list_classes)")
     effect: Optional[str] = Field(None, description="Mastery effect text fragment or effectId")
+    attribute: Optional[Literal["Strength", "Dexterity", "Intelligence"]] = Field(None, description=(
+        "PoE2 attribute nodes. allocate_node/allocate_path: the pick for attribute nodes on the new path "
+        "(default: the last one chosen, else Strength). set_attribute: the pick to give."))
+    count: Optional[int] = Field(None, description="set_attribute: switch only this many nodes")
     slot: Optional[str] = Field(None, description="Item slot, e.g. 'Ring 1', 'Body Armour', 'Jewel 26725' (see list_item_slots)")
     item_text: Optional[str] = Field(None, description="Item text as copied from the game (Ctrl+C) or PoB")
     name: Optional[str] = Field(None, description="equip_unique: unique name. create_rare: item name")
@@ -1174,6 +1187,7 @@ async def find_timeless_jewel(
     finds the same seed with any conqueror. With apply=true the best result (the rebuilt tree
     when rebuild >= 1) is put in the build; undo_last_change reverts it. Glorious Vanity is not
     supported yet. Takes a few minutes with rebuild, reports progress and can be cancelled."""
+    _only_poe1("The timeless jewel finder", "needs seed data that Path of Building for PoE2 doesn't include yet")
     from .timeless import find
 
     e = _engine()
@@ -1298,6 +1312,7 @@ def import_character(account: str | None = None, character: str | None = None, r
     with its #1234 suffix, and character name; the profile's Characters tab must be public),
     or from a saved character JSON file (json_path). Passive tree, jewels, items and gems are
     imported, like PoB's Import tab."""
+    _only_poe1("Character import")
     if json_path:
         p = Path(os.path.expanduser(json_path))
         if not p.is_absolute():
@@ -1350,6 +1365,7 @@ def list_cluster_jewel_options(size: Literal["Large", "Medium", "Small"] = "Larg
     with passive counts, sockets and the notable limit. With `skill` (e.g. "Fire Damage"): every
     notable that can roll with it, whether it's a prefix or suffix, and its stats. Create one
     with a create_cluster_jewel edit."""
+    _only_poe1("Cluster jewels", "don't exist in Path of Exile 2")
     return _call("cluster_jewel_options", {"size": size, "skill": skill, "item_level": item_level},
                  need_build=False)
 

@@ -4750,6 +4750,28 @@ function API.import_character(p)
 		charData.equipment = charData.equipment or charData.items
 		build.importTab:ImportItemsAndSkills(charData, true, true, false)
 	end
+	-- the importer leaves the main skill on the first group; pick the biggest linked group
+	-- with an active gem (body armour and main weapon first), or the one holding p.main_skill
+	local groups = build.skillsTab.socketGroupList
+	local best, bestKey
+	local want = p.main_skill and tostring(p.main_skill):lower()
+	for i, group in ipairs(groups) do
+		local active, n, hit = false, 0, false
+		for _, gem in ipairs(group.gemList or {}) do
+			n = n + 1
+			local ge = gem.gemData and gem.gemData.grantedEffect
+			if ge and not ge.support then
+				active = true
+				if want and (gem.nameSpec or ""):lower() == want then hit = true end
+			end
+		end
+		if active and group.enabled ~= false then
+			local main = (group.slot == "Body Armour" or group.slot == "Weapon 1") and 1 or 0
+			local key = (hit and 1000 or 0) + n * 2 + main
+			if not bestKey or key > bestKey then best, bestKey = i, key end
+		end
+	end
+	if best then build.mainSocketGroup = best end
 	rebuild()
 	return info()
 end
@@ -5595,6 +5617,19 @@ function API.compare_trees(p)
 	res.ascendancy = { current = a.tree.ascendancy, other = b.tree.ascendancy }
 	res.smallPassives = { current = a.tree.smallPassives, other = b.tree.smallPassives }
 	res.note = "current/other list the picks only that build has; stats.ratio = current / other"
+	return res
+end
+
+-- Names and types of tree nodes by id (p.ids), e.g. to read a downloaded character's passives
+function API.node_names(p)
+	local nodes = B().spec.tree.nodes
+	local res = {}
+	for _, id in ipairs(p.ids or {}) do
+		local node = nodes[tonumber(id)]
+		if node then
+			res[tostring(id)] = { name = node.dn, type = node.type, ascendancy = node.ascendancyName or nil }
+		end
+	end
 	return res
 end
 

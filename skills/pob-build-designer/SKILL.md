@@ -87,7 +87,8 @@ character cannot sustain.
 Use `search_gems` for the skill's tags and base stats, `search_uniques` for build-enabling
 items, `list_keystones` for keystones that change the rules. `popular_builds(ascendancy,
 skill)` shows what this league's ladder players of that skill or ascendancy rely on
-(keystones, uniques, anoints, masteries, gems); use it as a sanity check and a source of
+(keystones, uniques, anoints, gems) in a sample of public ladder characters; it takes
+about a minute, so call it once per question. Use it as a sanity check and a source of
 ideas, not as a template. The ladder favours strong, expensive builds, and a build that
 only works with the same mirror-tier uniques is not a fit for a modest budget. Sketch two or three
 candidate concepts in a sentence each when the brief is open, pick one and say why.
@@ -247,7 +248,7 @@ number is more useful than a large one the player will never see in game.
 ## Judging an existing build or guide
 
 `load_build` the link or code (or `load_ladder_build` for a real ladder character from
-poe.ninja), then work through pob-pitfalls.md (config, gear realism, uptime) and the
+the official ladder), then work through pob-pitfalls.md (config, gear realism, uptime) and the
 defense checklist above. `audit_config` switches off each enabled condition and shows
 what it was worth, which is the fastest way to find inflated numbers; then judge which
 of those the build really maintains. `rank_gear_upgrades` finds the best gear fixes.

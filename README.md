@@ -48,8 +48,8 @@ for the same build and config.
 | `fix_gaps` | Close resist and attribute gaps with valid suffixes in free slots on rare gear, then the cheapest tree nodes; preview or apply |
 | `trade_search` | A pathofexile.com trade search for upgrades in a slot: every mod that can roll there is weighted by its PoB-calculated value |
 | `price_check` | poe.ninja prices for uniques, or for everything unique the build wears |
-| `popular_builds` | What ladder players run (poe.ninja): share of characters using each ascendancy, main skill, keystone, unique, anoint, mastery and gem, filtered by ascendancy and/or skill |
-| `load_ladder_build` | Load a real poe.ninja ladder character (random, top, by rank, or by account/character; filter by ascendancy/skill) |
+| `popular_builds` | What ladder players run (official ladder + public profiles): share of a sample of characters using each ascendancy, main skill, skill gem, keystone, unique and anoint, filtered by ascendancy and/or main skill |
+| `load_ladder_build` | Load a real ladder character from its public profile (random, top, by rank, or by account/character; filter by ascendancy/main skill) |
 | `audit_config` | Switch off each enabled Configuration condition in turn and show what it was worth for DPS, EHP and max hits |
 | `rank_gear_upgrades` | The best single mod change per rare slot (new mod in a free affix or replacing the weakest), with resist-cap warnings |
 | `budget_upgrades` | The best gear you can buy for a budget in chaos or divine: every unique that fits each slot is tried in PoB and priced with poe.ninja, a plan for the whole budget is checked together, and rares get a trade search capped at the budget |
@@ -181,7 +181,8 @@ left out if you only play one game. The same tools work on PoE2 builds, with the
 - Prices are in exalted orbs (with divine and chaos), `budget_upgrades` budgets in exalted by
   default, and trade links open the PoE2 trade site.
 - Not available for PoE2: `find_timeless_jewel` and `list_cluster_jewel_options` (PoB for PoE2
-  has no seed data or cluster jewels), `import_character`, and the poe.ninja ladder tools.
+  has no seed data or cluster jewels), and `import_character` and the ladder tools (PoE2
+  characters can only be read with a pathofexile.com login, and there is no public PoE2 ladder).
 
 ## Example prompts
 
@@ -286,6 +287,12 @@ offline.
   trade site itself.
 - **Character import** uses the same public profile pages as PoB's Import tab, so the
   profile's Characters tab must be public. Account names need their `#1234` suffix.
+- **Ladder tools** read GGG's public ladder (`/api/ladders`) and then public profiles.
+  pathofexile.com allows about 15 character requests a minute (and 90 per half hour) per IP,
+  and clients that go over are locked out for a while, so pob-mcp paces itself below those
+  limits: `popular_builds` with 10 characters takes about a minute, and it stops with a
+  message instead of going over. poe.ninja's build pages aren't used: its build data is
+  internal and not offered to other apps.
 
 ## Build-designer skill
 
@@ -346,8 +353,9 @@ and weekly against the latest PoB, so a league update that breaks something show
 
 ## Limitations
 
-- `popular_builds` and `load_ladder_build` read poe.ninja's undocumented build API, which
-  changed in December 2026; until they're updated they stop with a message saying so.
+- `popular_builds` works from a small sample of public characters (up to 25), not the whole
+  ladder, and finds the main skill from the biggest linked group of gems, which can pick a
+  utility skill in an unusual setup. Characters with hidden gear are skipped.
 - PoE2 support covers what PoB for PoE2 models; see [Path of Exile 2](#path-of-exile-2) for
   the tools that are PoE1 only.
 - No character import from the PoE website (load a build code or XML instead).

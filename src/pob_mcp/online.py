@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -224,11 +225,9 @@ def build_trade_query(weights: dict, min_sum: float | None = None, online: bool 
 
 def fetch_character(account: str, character: str, realm: str = "pc") -> dict:
     """Downloads a character from a public profile, in the shape PoB's importer expects."""
-    q = (f"accountName={urllib.parse.quote(account, safe='')}"
-         f"&character={urllib.parse.quote(character, safe='')}&realm={realm}")
     try:
-        items = _get_json(f"{POE}/character-window/get-items?{q}", cache=False)
-        passives = _get_json(f"{POE}/character-window/get-passive-skills?{q}", cache=False)
+        items = _items_of(account, character, realm, cache=False)
+        passives = _passives_of(account, character, realm, cache=False)
     except PobError as exc:
         if "403" in str(exc):
             raise PobError("pathofexile.com refused access. The profile's Characters tab must be public "
@@ -247,159 +246,66 @@ def fetch_character(account: str, character: str, realm: str = "pc") -> dict:
 
 
 # ---------------------------------------------------------------------------
-# What players run (poe.ninja build ladder)
+# What players run: the official ladder (pathofexile.com) plus public characters
 #
-# poe.ninja's build pages are backed by an undocumented API: a protobuf search
-# result plus "NDIC" string dictionaries. The decoding below is written against
-# what the site serves (November 2026) and may need updating if it changes.
+# poe.ninja's build data is internal and not for other apps, so the ladder comes from
+# GGG's public ladder API and characters from public profiles, the same pages PoB's Import
+# tab reads. pathofexile.com rate-limits these per IP and locks out clients that go over, so
+# every request goes through _poe_get, which stays under the published limits.
 # ---------------------------------------------------------------------------
 
-NINJA_BUILDS = "https://poe.ninja/poe1/api/builds"
-_dict_cache: dict[str, list[str]] = {}
-
-# Dimension name in the search result -> name in our output
-BUILD_DIMENSIONS = {
-    "class": "ascendancies", "skills": "mainSkills", "allgems": "allGems",
-    "keypassives": "keystonesAndKeyNotables", "items": "uniques", "anointed": "anoints",
-    "masteries": "masteries", "secondascendancy": "bloodlines", "weaponmode": "weaponSetups",
-    "pantheon": "pantheon", "bandit": "bandit",
-}
+# (requests, seconds) we allow ourselves; GGG's are 15/60, 90/1800, 180/7200 for characters
+# and 5/5, 10/10 for the ladder. Ours are lower so other tools on the same IP have room.
+_LIMITS = {"character": [(12, 60), (80, 1800), (160, 7200)], "ladder": [(4, 5), (8, 10)]}
+_calls: dict[str, list[float]] = {"character": [], "ladder": []}
+_rate_lock = threading.Lock()
+LADDER_PAGE = 200
 
 
-def _get_bytes(url: str, timeout: float = 30) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _wait_turn(kind: str, max_wait: float = 65.0) -> None:
+    """Sleep until one more `kind` request fits every window, or raise if that's too long."""
+    with _rate_lock:
+        while True:
+            now = time.time()
+            calls = _calls[kind] = [t for t in _calls[kind] if now - t < 7200]
+            wait = 0.0
+            for n, secs in _LIMITS[kind]:
+                recent = [t for t in calls if now - t < secs]
+                if len(recent) >= n:
+                    wait = max(wait, recent[-n] + secs - now + 0.05)
+            if wait <= 0:
+                calls.append(now)
+                return
+            if wait > max_wait:
+                raise PobError(f"pathofexile.com allows only so many {kind} requests per IP; try again in "
+                               f"about {int(wait // 60) + 1} minutes")
+            time.sleep(wait)
+
+
+def _poe_get(url: str, kind: str, cache: bool = True):
+    with _lock:
+        hit = _cache.get(url)
+        if cache and hit and time.time() - hit[0] < CACHE_SECONDS:
+            return hit[1]
+    _wait_turn(kind)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            return resp.read()
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+            data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            retry = exc.headers.get("Retry-After") or "60"
+            # count the window as full so nothing else is sent before it clears
+            with _rate_lock:
+                _calls[kind] += [time.time()] * 200
+            raise PobError(f"pathofexile.com is rate-limiting requests from this IP; wait {retry} seconds") from exc
         raise PobError(f"{url.split('?')[0]} returned HTTP {exc.code}") from exc
     except Exception as exc:  # noqa: BLE001
         raise PobError(f"Could not reach {url.split('?')[0]}: {exc}") from exc
-
-
-def _pb_fields(buf: bytes) -> list[tuple[int, int, object]]:
-    """Generic protobuf wire-format decoder: [(field, wiretype, value)]."""
-    out, i, n = [], 0, len(buf)
-
-    def varint(i):
-        r = s = 0
-        while True:
-            c = buf[i]
-            i += 1
-            r |= (c & 0x7F) << s
-            s += 7
-            if c < 0x80:
-                return r, i
-
-    while i < n:
-        key, i = varint(i)
-        field, wt = key >> 3, key & 7
-        if wt == 0:
-            v, i = varint(i)
-        elif wt == 1:
-            v, i = buf[i:i + 8], i + 8
-        elif wt == 5:
-            v, i = buf[i:i + 4], i + 4
-        elif wt == 2:
-            ln, i = varint(i)
-            v, i = buf[i:i + ln], i + ln
-        else:
-            raise PobError("Unexpected data from poe.ninja (protobuf wire type %d)" % wt)
-        out.append((field, wt, v))
-    return out
-
-
-def _ndic(buf: bytes) -> list[str]:
-    """poe.ninja's NDIC string dictionary: header, block index, length bytes, strings."""
-    import struct
-    if buf[:4] != b"NDIC":
-        raise PobError("Unexpected dictionary format from poe.ninja")
-    count = struct.unpack_from("<I", buf, 12)[0]
-    blocks = struct.unpack_from("<I", buf, 28)[0]
-    len_bytes = struct.unpack_from("<I", buf, 32)[0]  # size of the varint length table
-    i = 0x24 + 8 * blocks
-    end = i + len_bytes
-    lengths = []
-    while i < end:
-        r = sh = 0
-        while True:
-            c = buf[i]
-            i += 1
-            r |= (c & 0x7F) << sh
-            sh += 7
-            if c < 0x80:
-                break
-        lengths.append(r)
-    if len(lengths) != count:
-        raise PobError("Could not decode a poe.ninja dictionary (format changed?)")
-    out = []
-    for ln in lengths:
-        out.append(buf[i:i + ln].decode("utf-8", "replace"))
-        i += ln
-    if i != len(buf):
-        raise PobError("Could not decode a poe.ninja dictionary (format changed?)")
-    return out
-
-
-def _dictionary(hash_: str) -> list[str]:
-    if hash_ not in _dict_cache:
-        _dict_cache[hash_] = _ndic(_get_bytes(f"{NINJA_BUILDS}/dictionary/{hash_}"))
-    return _dict_cache[hash_]
-
-
-def _snapshot(league: str | None, kind: str) -> dict:
-    state = _get_json("https://poe.ninja/poe1/api/data/index-state")
-    snaps = [s for s in state.get("snapshotVersions", []) if s.get("type") == kind]
-    if not snaps:
-        raise PobError("poe.ninja's ladder data isn't available in the form this tool reads (its "
-                       "undocumented build API has changed), so ladder tools can't be used right now")
-    if league:
-        want = league.lower()
-        for s in snaps:
-            if want in (str(s.get("name", "")).lower(), str(s.get("url", "")).lower(),
-                        str(s.get("snapshotName", "")).lower()):
-                return s
-        raise PobError(f"No poe.ninja build snapshot for league '{league}'. Available: "
-                       + ", ".join(sorted({s['name'] for s in snaps})))
-    return snaps[0]
-
-
-def _search(snap: dict, params: dict) -> tuple[int, dict[str, str], list]:
-    url = f"{NINJA_BUILDS}/{snap['version']}/search?" + urllib.parse.urlencode(params)
-    with _lock:
-        hit = _cache.get(url)
-    if hit and time.time() - hit[0] < CACHE_SECONDS:
-        raw = hit[1]
-    else:
-        raw = _get_bytes(url)
+    if cache:
         with _lock:
-            _cache[url] = (time.time(), raw)
-    top_fields = _pb_fields(raw)
-    if not top_fields or top_fields[0][1] != 2:
-        raise PobError("Unexpected search result from poe.ninja (format changed?)")
-    result = _pb_fields(top_fields[0][2])
-    total = next((v for f, wt, v in result if f == 1 and wt == 0), 0)
-    dicts: dict[str, str] = {}
-    dims: list[tuple[str, str, list[tuple[int, int]]]] = []
-    for f, wt, v in result:
-        if wt != 2:
-            continue
-        if f == 6:  # dictionary reference: name, hash(es)
-            parts = [x[2].decode() for x in _pb_fields(v) if x[1] == 2]
-            if len(parts) >= 2:
-                dicts[parts[0]] = parts[1]
-        elif f == 2:  # dimension: id, dictionary name, entries (index, count)
-            sub = _pb_fields(v)
-            strs = [x[2].decode() for x in sub if x[0] in (1, 2) and x[1] == 2]
-            if len(strs) < 2:
-                continue
-            entries = []
-            for x in sub:
-                if x[0] == 3 and x[1] == 2:
-                    e = {ff: vv for ff, _, vv in _pb_fields(x[2])}
-                    entries.append((int(e.get(1, 0)), int(e.get(2, 0))))
-            dims.append((strs[0], strs[1], entries))
-    return total, dicts, dims
+            _cache[url] = (time.time(), data)
+    return data
 
 
 def _canonical(value: str, names: list[str], what: str) -> str:
@@ -410,119 +316,150 @@ def _canonical(value: str, names: list[str], what: str) -> str:
         return by_lower[v]
     close = difflib.get_close_matches(v, list(by_lower), n=5, cutoff=0.6)
     hint = (" Did you mean: " + ", ".join(by_lower[c] for c in close) + "?") if close else ""
-    raise PobError(f"poe.ninja has no {what} named '{value}'.{hint}")
+    raise PobError(f"No {what} named '{value}'.{hint}")
 
 
-_GENERIC_ITEM = ("Normal ", "Magic ", "Rare ")
+def ladder_characters(league: str | None = None, ascendancy: str | None = None, scan: int = 1000,
+                      classes: list[str] | None = None) -> dict:
+    """Public, living characters from the top `scan` of the official ladder (by experience),
+    optionally only one class or ascendancy. `classes` (valid names) turns a typo into a hint."""
+    league = league or current_league("poe1")
+    if ascendancy and classes:
+        ascendancy = _canonical(ascendancy, classes, "class or ascendancy")
+    scan = max(LADDER_PAGE, min(int(scan), 15000))
+    rows, total = [], None
+    for offset in range(0, scan, LADDER_PAGE):
+        if total is not None and offset >= total:
+            break
+        q = urllib.parse.urlencode({"limit": LADDER_PAGE, "offset": offset})
+        try:
+            data = _poe_get(f"{POE}/api/ladders/{urllib.parse.quote(league, safe='')}?{q}", "ladder")
+        except PobError as exc:
+            if "404" in str(exc):
+                raise PobError(f"No ladder for league '{league}' on pathofexile.com") from exc
+            raise
+        total = data.get("total") or 0
+        for e in data.get("entries") or []:
+            ch, acc = e.get("character") or {}, e.get("account") or {}
+            if not e.get("public") or e.get("dead") or e.get("retired"):
+                continue
+            if ascendancy and str(ch.get("class", "")).lower() != ascendancy.lower():
+                continue
+            rows.append({"rank": e.get("rank"), "character": ch.get("name"), "account": acc.get("name"),
+                         "level": ch.get("level"), "class": ch.get("class")})
+    return {"league": league, "scanned": min(scan, total or scan), "ladderSize": total,
+            "filters": {"ascendancy": ascendancy} if ascendancy else {}, "characters": rows}
 
 
-def build_stats(league: str | None = None, ascendancy: str | None = None, skill: str | None = None,
-                top: int = 10, kind: str = "exp") -> dict:
-    """Share of ladder characters using each ascendancy, skill, keystone, unique, anoint and
-    mastery, optionally filtered by ascendancy and/or main skill."""
-    snap = _snapshot(league, kind)
-    params = {"overview": snap["snapshotName"], "type": kind}
-    total, dicts, dims = _search(snap, params)
-    if ascendancy or skill:
-        dim_dict = {d: dn for d, dn, _ in dims}
-        if ascendancy:
-            params["class"] = _canonical(ascendancy, _dictionary(dicts[dim_dict["class"]]), "class or ascendancy")
-        if skill:
-            params["skills"] = _canonical(skill, _dictionary(dicts[dim_dict["skills"]]), "main skill")
-        total, dicts, dims = _search(snap, params)
+def _items_of(account: str, character: str, realm: str = "pc", cache: bool = True) -> dict:
+    q = (f"accountName={urllib.parse.quote(account, safe='')}"
+         f"&character={urllib.parse.quote(character, safe='')}&realm={realm}")
+    return _poe_get(f"{POE}/character-window/get-items?{q}", "character", cache)
 
-    out: dict = {"league": snap["name"], "characters": total,
-                 "filters": {k: v for k, v in params.items() if k not in ("overview", "type")},
-                 "source": "poe.ninja builds ladder (top characters by experience)"}
-    if not total:
-        out["note"] = "No ladder characters match these filters."
-        return out
-    for dim_id, dict_name, entries in dims:
-        key = BUILD_DIMENSIONS.get(dim_id)
-        if not key or dict_name not in dicts:
+
+def _passives_of(account: str, character: str, realm: str = "pc", cache: bool = True) -> dict:
+    q = (f"accountName={urllib.parse.quote(account, safe='')}"
+         f"&character={urllib.parse.quote(character, safe='')}&realm={realm}")
+    return _poe_get(f"{POE}/character-window/get-passive-skills?{q}", "character", cache)
+
+
+def gear_summary(items: dict) -> dict:
+    """What a character runs, read from its items JSON: main skill (the active gem in the
+    biggest linked group), other active gems, uniques and the anoint."""
+    groups = []
+    uniques, anoint = [], None
+    for it in items.get("items") or []:
+        if it.get("inventoryId") in ("MainInventory", "ExpandedMainInventory", "Weapon2", "Offhand2"):
             continue
-        names = _dictionary(dicts[dict_name])
-        rows = [(names[i] if i < len(names) else f"#{i}", c) for i, c in entries if c > 0]
-        rows.sort(key=lambda r: -r[1])
-        if dim_id == "items":
-            generic = [r for r in rows if r[0].startswith(_GENERIC_ITEM)]
-            rows = [r for r in rows if not r[0].startswith(_GENERIC_ITEM)]
-            out["itemRarityBySlot"] = [{"name": n, "count": c, "pct": round(100 * c / total, 1)}
-                                       for n, c in generic[:top]]
-        out[key] = [{"name": n, "count": c, "pct": round(100 * c / total, 1)} for n, c in rows[:top]]
-    return out
+        if it.get("frameType") == 3 and it.get("name"):
+            uniques.append(it["name"])
+        for m in it.get("enchantMods") or []:
+            if it.get("inventoryId") == "Amulet" and m.startswith("Allocates "):
+                anoint = re.sub(r"\[(?:[^|\]]*\|)?([^\]]*)\]", r"\1", m[len("Allocates "):])
+        sockets = it.get("sockets") or []
+        by_group: dict[int, list[dict]] = {}
+        for g in it.get("socketedItems") or []:
+            if g.get("frameType") != 4:   # gems only
+                continue
+            i = g.get("socket")
+            grp = sockets[i].get("group", i) if isinstance(i, int) and i < len(sockets) else i
+            by_group.setdefault(grp, []).append(g)
+        for gems in by_group.values():
+            active = [g["typeLine"] for g in gems if not g.get("support") and g.get("typeLine")]
+            if active:
+                groups.append((len(gems), it.get("inventoryId") in ("BodyArmour", "Weapon"), active))
+    groups.sort(key=lambda g: (g[0], g[1]), reverse=True)
+    main = groups[0][2][0] if groups else None
+    actives = list(dict.fromkeys(a for g in groups for a in g[2]))
+    char = items.get("character") or {}
+    return {"class": char.get("class"), "level": char.get("level"), "mainSkill": main,
+            "activeGems": actives, "uniques": list(dict.fromkeys(uniques)), "anoint": anoint}
 
 
-def _row_columns(raw_result_fields) -> dict[str, list[str]]:
-    """Text columns of the ladder rows (field 12): name, account, dps.total, ehp__str, ..."""
-    cols = {}
-    for f, wt, v in raw_result_fields:
-        if f != 12 or wt != 2:
+def _skill_matches(summary: dict, skill: str) -> bool:
+    s = skill.strip().lower()
+    main = (summary.get("mainSkill") or "").lower()
+    return bool(main) and (main == s or main.startswith(s + " of ") or main == "vaal " + s)
+
+
+def ladder_sample(league: str | None = None, ascendancy: str | None = None, skill: str | None = None,
+                  sample: int = 10, max_checked: int | None = None, classes: list[str] | None = None,
+                  want_passives: bool = True, progress=None) -> dict:
+    """Up to `sample` ladder characters (with their items and passives) matching the filters.
+    Characters are read in ladder order; with a `skill` filter each one's items are read first
+    and its passives only if the main skill matches."""
+    lad = ladder_characters(league, ascendancy, scan=3000 if ascendancy else 1000, classes=classes)
+    max_checked = max_checked or (sample * 3 if skill else sample)
+    picked, checked, errors = [], 0, 0
+    for row in lad["characters"]:
+        if len(picked) >= sample or checked >= max_checked:
+            break
+        checked += 1
+        if progress:
+            progress(len(picked), sample, f"reading {row['character']} (rank {row['rank']})")
+        try:
+            items = _items_of(row["account"], row["character"])
+        except PobError as exc:
+            if "rate" in str(exc) or "allows only" in str(exc):
+                if picked:
+                    break   # keep what we have
+                raise
+            errors += 1
             continue
-        sub = _pb_fields(v)
-        names = [x[2].decode() for x in sub if x[0] == 1 and x[1] == 2]
-        values = [x[2].decode("utf-8", "replace") for x in sub if x[0] == 7 and x[1] == 2]
-        if names and values:
-            cols[names[0]] = values
-    return cols
+        summ = gear_summary(items)
+        if not summ["mainSkill"]:
+            errors += 1     # gear hidden or empty: nothing to learn from it
+            continue
+        if skill and not _skill_matches(summ, skill):
+            continue
+        passives = None
+        if want_passives:
+            try:
+                passives = _passives_of(row["account"], row["character"])
+            except PobError as exc:
+                if not ("rate" in str(exc) or "allows only" in str(exc)):
+                    errors += 1
+                    continue
+                if picked:
+                    break
+                raise
+        picked.append({"row": row, "items": items, "passives": passives, "summary": summ})
+    return {"league": lad["league"], "ladderSize": lad["ladderSize"], "scanned": lad["scanned"],
+            "matchingOnLadder": len(lad["characters"]), "checked": checked, "unreadable": errors,
+            "filters": {**lad["filters"], **({"skill": skill} if skill else {})}, "picked": picked}
 
 
-def _short_number(text: str) -> float | None:
-    """'2.8M' -> 2800000, '108k' -> 108000, '0.53' -> 0.53."""
-    t = text.strip().replace(",", "")
-    mult = 1.0
-    if t[-1:].lower() in ("k", "m", "b"):
-        mult = {"k": 1e3, "m": 1e6, "b": 1e9}[t[-1].lower()]
-        t = t[:-1]
-    try:
-        return float(t) * mult
-    except ValueError:
-        return None
+def character_json(entry: dict) -> dict:
+    """A sampled character in the shape PoB's importer expects (like fetch_character)."""
+    char = dict(entry["items"]["character"])
+    char["equipment"] = entry["items"].get("items", [])
+    char["passives"] = entry["passives"] or {}
+    char["jewels"] = (entry["passives"] or {}).get("items", [])
+    return char
 
 
-def ladder_characters(league: str | None = None, ascendancy: str | None = None,
-                      skill: str | None = None, kind: str = "exp") -> dict:
-    """The ladder rows poe.ninja shows for these filters (top characters by experience)."""
-    snap = _snapshot(league, kind)
-    params = {"overview": snap["snapshotName"], "type": kind}
-    total, dicts, dims = _search(snap, params)
-    if ascendancy or skill:
-        dim_dict = {d: dn for d, dn, _ in dims}
-        if ascendancy:
-            params["class"] = _canonical(ascendancy, _dictionary(dicts[dim_dict["class"]]), "class or ascendancy")
-        if skill:
-            params["skills"] = _canonical(skill, _dictionary(dicts[dim_dict["skills"]]), "main skill")
-    url = f"{NINJA_BUILDS}/{snap['version']}/search?" + urllib.parse.urlencode(params)
-    with _lock:
-        hit = _cache.get(url)
-    raw = hit[1] if hit and time.time() - hit[0] < CACHE_SECONDS else _get_bytes(url)
-    with _lock:
-        _cache[url] = (time.time(), raw)
-    fields = _pb_fields(_pb_fields(raw)[0][2])
-    cols = _row_columns(fields)
-    names, accounts = cols.get("name", []), cols.get("account", [])
-    rows = []
-    for i, (n, a) in enumerate(zip(names, accounts)):
-        row = {"rank": i + 1, "character": n, "account": a}
-        for key, label in (("dps.total", "dps"), ("ehp__str", "ehp")):
-            vals = cols.get(key)
-            if vals and i < len(vals) and vals[i]:
-                row[label] = vals[i]
-                num = _short_number(vals[i])
-                if num is not None:
-                    row[label + "Value"] = num
-        rows.append(row)
-    return {"league": snap["name"], "snapshot": snap, "filters": {k: v for k, v in params.items()
-                                                                 if k not in ("overview", "type")},
-            "characters": rows}
-
-
-def ladder_character(account: str, character: str, league: str | None = None, kind: str = "exp") -> dict:
-    """One ladder character from poe.ninja, including its Path of Building export code."""
-    snap = _snapshot(league, kind)
-    params = {"account": account, "name": character, "overview": snap["snapshotName"], "type": kind}
-    url = f"{NINJA_BUILDS}/{snap['version']}/character?" + urllib.parse.urlencode(params)
-    data = _get_json(url)
-    if not isinstance(data, dict) or not data.get("pathOfBuildingExport"):
-        raise PobError(f"poe.ninja has no Path of Building export for {character} ({account}) in {snap['name']}")
-    return data
+def share_table(values: list[list[str]], n: int, top: int) -> list[dict]:
+    """[{name, count, pct}] for how many of `n` characters have each value."""
+    from collections import Counter
+    c = Counter(v for vs in values for v in dict.fromkeys(x for x in vs if x))
+    return [{"name": k, "count": v, "pct": round(100 * v / n, 1)} for k, v in c.most_common(top)]

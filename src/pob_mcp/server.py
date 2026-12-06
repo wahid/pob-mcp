@@ -936,68 +936,153 @@ def trade_search(slot: str, weights: dict[str, float] | None = None, base: str |
             **online.trade_url(lg, query, game=game), "query": query}
 
 
+def _poe1_engine() -> PobEngine:
+    """The PoE1 engine for lookups, without making it the active one (keeps the current build)."""
+    if engine is not None and engine.game == "poe1":
+        return engine
+    e = engines.get("poe1")
+    if e is None:
+        try:
+            e = PobEngine(None, "poe1")
+            e.game
+        except PobError as exc:
+            raise PobError(f"Path of Exile 1 isn't set up: {exc}") from exc
+        engines["poe1"] = e
+    return e
+
+
+def _class_names(e: PobEngine) -> list[str]:
+    names = []
+    for c in e.call("list_classes")["classes"]:
+        names += [c["name"], *c["ascendancies"]]
+    return names
+
+
 @mcp.tool()
-def popular_builds(ascendancy: str | None = None, skill: str | None = None, league: str | None = None,
-                   top: int = 10) -> dict:
-    """What ladder players actually run, from poe.ninja's build data (current league by
-    default): how many characters match, and the share using each ascendancy, main skill,
-    keystone/key notable, unique, anoint, mastery, bloodline and pantheon. Filter by
-    `ascendancy` (e.g. "Deadeye") and/or main `skill` (e.g. "Lightning Arrow").
+async def popular_builds(ascendancy: str | None = None, skill: str | None = None, league: str | None = None,
+                         top: int = 10, sample: int = 10, ctx: Context | None = None) -> dict:
+    """What ladder players actually run (Path of Exile 1). Reads the official pathofexile.com
+    ladder (top characters by experience, current league by default), filters it by
+    `ascendancy` (e.g. "Deadeye") and/or main `skill` (e.g. "Lightning Arrow"), and downloads
+    up to `sample` public characters (max 25) to count the share using each ascendancy, main
+    skill, other skill gem, keystone, unique and anoint.
 
-    Use it to sanity-check a design against what works this league (which uniques and
-    keystones a skill's players rely on), not as a template to copy. The ladder is biased
-    toward strong, popular and expensive builds. poe.ninja's API is undocumented, so this can
-    break if the site changes. Path of Exile 1 only."""
-    return online.build_stats(league=league, ascendancy=ascendancy, skill=skill, top=max(1, min(top, 50)))
+    pathofexile.com allows about 15 character requests a minute per IP and two per character
+    are needed, so 10 characters take about a minute and filtering by skill takes longer (the
+    main skill is only known after downloading). Use it to sanity-check a design against what
+    works this league, not as a template; the ladder leans toward strong, popular and
+    expensive builds."""
+    sample = max(1, min(int(sample), 25))
+    top = max(1, min(int(top), 50))
+
+    def work(progress, cancel):
+        e = _poe1_engine()
+
+        def step(done, total, message):
+            if cancel.is_set():
+                raise PobError("Cancelled")
+            progress(done, total, message)
+
+        res = online.ladder_sample(league, ascendancy, skill, sample=sample, classes=_class_names(e),
+                                   progress=step)
+        picked = res.pop("picked")
+        out = {**res, "characters": len(picked),
+               "source": "pathofexile.com ladder and public character profiles"}
+        if not picked:
+            out["note"] = ("No public ladder character matches these filters" +
+                           (f" among the {res['checked']} checked" if skill else "") + ".")
+            return out
+        ids = sorted({h for p in picked for h in ((p["passives"] or {}).get("hashes") or [])})
+        names = e.call("node_names", {"ids": ids}) if ids else {}
+
+        def keystones(p):
+            return [names[str(h)]["name"] for h in ((p["passives"] or {}).get("hashes") or [])
+                    if names.get(str(h), {}).get("type") == "Keystone"]
+
+        n = len(picked)
+        out["ascendancies"] = online.share_table([[p["summary"]["class"]] for p in picked], n, top)
+        out["mainSkills"] = online.share_table([[p["summary"]["mainSkill"]] for p in picked], n, top)
+        out["skillGems"] = online.share_table([p["summary"]["activeGems"] for p in picked], n, top)
+        out["keystones"] = online.share_table([keystones(p) for p in picked], n, top)
+        out["uniques"] = online.share_table([p["summary"]["uniques"] for p in picked], n, top)
+        out["anoints"] = online.share_table([[p["summary"]["anoint"]] for p in picked], n, top)
+        out["sampled"] = [{**p["row"], "mainSkill": p["summary"]["mainSkill"]} for p in picked]
+        return out
+
+    return await _run_with_progress(ctx, work)
 
 
 @mcp.tool()
-def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
-                      account: str | None = None, character: str | None = None,
-                      pick: str = "random", league: str | None = None) -> dict:
-    """Load a real ladder character from poe.ninja into Path of Building (current league by
-    default). Give `account` and `character` for a specific one, or filter the ladder by
-    `ascendancy` and/or main `skill` and choose with `pick`: "random" (default), "top", or a
-    rank number ("7"). "random" skips characters that look ungeared (poe.ninja EHP under 10k
-    or DPS under 100k), which are common on the experience ladder; pick="any" doesn't.
-    Returns the build summary, the ladder row (poe.ninja's DPS/EHP figures) and the other
-    candidates. Uses poe.ninja's undocumented API. Path of Exile 1 only."""
+async def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
+                            account: str | None = None, character: str | None = None,
+                            pick: str = "random", league: str | None = None,
+                            ctx: Context | None = None) -> dict:
+    """Load a real ladder character into Path of Building (Path of Exile 1, current league by
+    default). Give `account` (with its #1234 suffix) and `character` for a specific one, or
+    filter the official pathofexile.com ladder by `ascendancy` and/or main `skill` and choose
+    with `pick`: "random" (default, among the top 200 matches), "top", or a rank among the
+    matches ("7"). Only public profiles can be read. Returns the build summary, the ladder row
+    and other candidates. With a `skill` filter, characters are downloaded one by one until
+    one's main skill matches, which takes a few seconds each."""
     import random as _random
-    candidates = None
-    if not (account and character):
-        lad = online.ladder_characters(league=league, ascendancy=ascendancy, skill=skill)
-        candidates = lad["characters"]
-        if not candidates:
-            raise PobError("No ladder characters match these filters")
-        if pick == "top":
-            row = candidates[0]
-        elif str(pick).isdigit():
-            idx = int(pick) - 1
-            if not 0 <= idx < len(candidates):
-                raise PobError(f"Rank {pick} is out of range (1-{len(candidates)})")
-            row = candidates[idx]
+
+    def work(progress, cancel):
+        e = _poe1_engine()
+        candidates, row = None, None
+        if account and character:
+            data = online.fetch_character(account, character)
+            row = {"account": account, "character": character}
         else:
-            pool = candidates
-            if pick != "any":
-                geared = [c for c in candidates
-                          if c.get("ehpValue", 0) >= 10_000 and c.get("dpsValue", 0) >= 100_000]
-                pool = geared or candidates
-            row = _random.choice(pool)
-        account, character = row["account"], row["character"]
-    else:
-        row = {"account": account, "character": character}
-    data = online.ladder_character(account, character, league=league)
-    res = _use_game("poe1").load_build(data["pathOfBuildingExport"], f"{character} (poe.ninja)")
-    _history.clear()
-    _source.clear()
-    out = {"loaded": res, "ladder": {**row, "league": data.get("league"), "level": data.get("level"),
-                                     "class": data.get("class"),
-                                     "mainSkills": [s.get("name") or (s.get("allGems") or [{}])[0].get("name")
-                                                    for s in (data.get("skills") or [])][:6],
-                                     "updated": data.get("updatedUtc")}}
-    if candidates:
-        out["otherCandidates"] = [c for c in candidates if c is not row][:10]
-    return out
+            lad = online.ladder_characters(league, ascendancy, scan=3000 if ascendancy else 1000,
+                                           classes=_class_names(e))
+            candidates = lad["characters"]
+            if not candidates:
+                raise PobError("No public ladder characters match these filters")
+            if pick == "top":
+                order = candidates
+            elif str(pick).isdigit():
+                idx = int(pick) - 1
+                if not 0 <= idx < len(candidates):
+                    raise PobError(f"Rank {pick} is out of range (1-{len(candidates)})")
+                order = candidates[idx:]
+            else:
+                order = candidates[:200]
+                _random.shuffle(order)
+            data = None
+            for i, cand in enumerate(order[:15] if skill else order[:3]):
+                if cancel.is_set():
+                    raise PobError("Cancelled")
+                progress(i, 15 if skill else 3, f"reading {cand['character']} (rank {cand['rank']})")
+                try:
+                    items = online._items_of(cand["account"], cand["character"])
+                except PobError as exc:
+                    if "rate" in str(exc) or "allows only" in str(exc):
+                        raise
+                    continue
+                summ = online.gear_summary(items)
+                if not summ["mainSkill"] or (skill and not online._skill_matches(summ, skill)):
+                    continue
+                passives = online._passives_of(cand["account"], cand["character"])
+                data = online.character_json({"items": items, "passives": passives})
+                row = {**cand, "mainSkill": summ["mainSkill"]}
+                break
+            if data is None:
+                raise PobError("None of the characters checked " +
+                               (f"has {skill} as their main skill" if skill else "could be read") +
+                               "; try again (picks are random) or loosen the filters")
+        import json as _json
+        target = _use_game("poe1")
+        res = target.call("import_character", {"character_json": _json.dumps(data),
+                                                "main_skill": (row or {}).get("mainSkill")})
+        target.loaded = True
+        _history.clear()
+        _source.clear()
+        out = {"loaded": res, "ladder": {**row, "league": league or online.current_league("poe1")}}
+        if candidates:
+            out["otherCandidates"] = [c for c in candidates[:40] if c["character"] != row["character"]][:10]
+        return out
+
+    return await _run_with_progress(ctx, work)
 
 
 @mcp.tool()

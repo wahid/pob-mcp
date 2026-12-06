@@ -17,8 +17,14 @@ Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingC
 - Prices from poe.ninja's PoE2 economy (exalted, divine, chaos); `budget_upgrades` budgets in
   exalted by default and accepts `currency: "exalted"`; trade links use the PoE2 trade site.
 - PoE1-only tools (timeless jewels, cluster jewels, character import) say so on a PoE2 build.
-- `popular_builds` and `load_ladder_build` explain that poe.ninja's build data can't be read
-  (its API changed) instead of a cryptic error.
+- `popular_builds` and `load_ladder_build` work again. poe.ninja's build data is now internal and
+  behind bot protection, so they read the official pathofexile.com ladder and public
+  profiles instead. `popular_builds` samples up to 25 characters (`sample`, default 10) and
+  reports main skills, skill gems, keystones, uniques and anoints. Requests are paced
+  under pathofexile.com's per-IP limits, and the tool stops with a message rather than
+  going over. Both tools report progress and can be cancelled.
+- Imported characters (`import_character`, `load_ladder_build`) get their main skill set to
+  the biggest linked group instead of PoB's default first group.
 
 ## 0.5.4
 

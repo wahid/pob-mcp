@@ -927,12 +927,13 @@ def trade_search(slot: str, weights: dict[str, float] | None = None, base: str |
     w = _call("trade_weights", {"slot": slot, "weights": weights, "base": base, "max_stats": max_stats})
     if not w["stats"]:
         raise PobError("No mod on this base improves the chosen stats")
-    lg = league or online.current_league()
+    game = _engine().game
+    lg = league or online.current_league(game)
     min_sum = w.get("currentWeightedSum") if better_than_current else None
     query = online.build_trade_query(w, min_sum=min_sum or None, online=online_only)
     return {"league": lg, "slot": slot, "category": w["category"], "currentItem": w.get("currentItem"),
             "minimumWeightedSum": min_sum or None, "statWeights": w["stats"],
-            **online.trade_url(lg, query), "query": query}
+            **online.trade_url(lg, query, game=game), "query": query}
 
 
 @mcp.tool()
@@ -946,7 +947,7 @@ def popular_builds(ascendancy: str | None = None, skill: str | None = None, leag
     Use it to sanity-check a design against what works this league (which uniques and
     keystones a skill's players rely on), not as a template to copy. The ladder is biased
     toward strong, popular and expensive builds. poe.ninja's API is undocumented, so this can
-    break if the site changes."""
+    break if the site changes. Path of Exile 1 only."""
     return online.build_stats(league=league, ascendancy=ascendancy, skill=skill, top=max(1, min(top, 50)))
 
 
@@ -960,7 +961,7 @@ def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
     rank number ("7"). "random" skips characters that look ungeared (poe.ninja EHP under 10k
     or DPS under 100k), which are common on the experience ladder; pick="any" doesn't.
     Returns the build summary, the ladder row (poe.ninja's DPS/EHP figures) and the other
-    candidates. Uses poe.ninja's undocumented API."""
+    candidates. Uses poe.ninja's undocumented API. Path of Exile 1 only."""
     import random as _random
     candidates = None
     if not (account and character):
@@ -986,7 +987,7 @@ def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
     else:
         row = {"account": account, "character": character}
     data = online.ladder_character(account, character, league=league)
-    res = _engine().load_build(data["pathOfBuildingExport"], f"{character} (poe.ninja)")
+    res = _use_game("poe1").load_build(data["pathOfBuildingExport"], f"{character} (poe.ninja)")
     _history.clear()
     _source.clear()
     out = {"loaded": res, "ladder": {**row, "league": data.get("league"), "level": data.get("level"),
@@ -1001,7 +1002,8 @@ def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
 
 @mcp.tool()
 def price_check(names: list[str] | None = None, league: str | None = None) -> dict:
-    """Current poe.ninja prices (chaos and divine) for unique items by name. With no names,
+    """Current poe.ninja prices for unique items by name: chaos and divine for Path of Exile 1,
+    exalted, divine and chaos for Path of Exile 2 (the game of the loaded build). With no names,
     prices every unique equipped in the build and gives the total. `league` defaults to the
     current challenge league."""
     total = None
@@ -1011,10 +1013,13 @@ def price_check(names: list[str] | None = None, league: str | None = None) -> di
         if not names:
             return {"prices": [], "note": "No uniques equipped"}
         total = True
-    res = online.unique_prices(names, league)
+    game = _engine().game
+    res = online.unique_prices(names, league, game=game)
     if total:
         res["totalChaos"] = round(sum(p.get("chaos") or 0 for p in res["prices"]), 1)
         res["totalDivine"] = round(sum(p.get("divine") or 0 for p in res["prices"]), 2)
+        if game == "poe2":
+            res["totalExalted"] = round(sum(p.get("exalted") or 0 for p in res["prices"]), 1)
     return res
 
 
@@ -1386,15 +1391,16 @@ def rank_gear_upgrades(weights: dict[str, float] | None = None, slots: list[str]
 
 
 @mcp.tool()
-def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos",
+def budget_upgrades(budget: float, currency: Literal["chaos", "divine", "exalted"] | None = None,
                     weights: dict[str, float] | None = None, slots: list[str] | None = None,
                     top: int = 10, league: str | None = None, max_loss: float = 5) -> dict:
-    """The best gear upgrades you can buy for `budget` (in chaos or divine).
+    """The best gear upgrades you can buy for `budget` (in `currency`: chaos, divine or exalted;
+    by default chaos for Path of Exile 1 and exalted for Path of Exile 2).
 
     Uniques: every unique that fits each gear slot is tried in PoB (default rolls, latest
     variant) and scored by `weights` (default main DPS 1 + TotalEHP 0.5); those that score
     better than what is equipped are priced with poe.ninja and the ones within budget are
-    listed with their gain per chaos. A unique that costs more than `max_loss` % of DPS, EHP,
+    listed with their gain per chaos (per exalted in PoE2). A unique that costs more than `max_loss` % of DPS, EHP,
     life or a max hit is not counted as an upgrade (raise it to allow trade-offs). `plan` is the best set to buy with the whole budget (one
     item per slot, most gain per chaos first), with the stats of buying them all together.
     Rares can't be priced automatically, so for the slots where a single better mod gains the
@@ -1410,33 +1416,45 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
     top = max(1, min(top, 30))
     max_loss = max(0.0, min(float(max_loss), 100.0))
     found = _call("unique_upgrades", {"weights": weights, "slots": slots, "max_loss": max_loss})
-    table = online.unique_price_table(league)
+    game = _engine().game
+    table = online.unique_price_table(league, game=game)
     prices = table["prices"]
-    rate = next((p["chaos"] / p["divine"] for p in prices.values()
-                 if p.get("divine") and p["divine"] >= 1 and p.get("chaos")), None)
-    if currency == "divine" and not rate:
-        raise PobError("Could not work out the divine price from poe.ninja; give the budget in chaos")
-    budget_chaos = budget * rate if currency == "divine" else budget
+    unit = table["unit"]                    # what the game trades in: chaos (PoE1) or exalted (PoE2)
+    Unit = unit.capitalize()
+    currency = currency or unit
+    def unit_per(cur):
+        # from the dearest item priced in both, where rounding matters least
+        both = [p for p in prices.values() if p.get(cur) and p[cur] >= 1 and p.get(unit)]
+        best = max(both, key=lambda p: p[cur], default=None)
+        return best[unit] / best[cur] if best else None
+
+    rate = None                             # `unit` per one `currency`
+    if currency != unit:
+        rate = unit_per(currency)
+        if not rate:
+            raise PobError(f"Could not work out the {currency} price from poe.ninja; give the budget in {unit}")
+    budget_u = budget * rate if rate else budget
+    per_divine = unit_per("divine")
     affordable, too_dear, unpriced = [], [], []
     for u in found["upgrades"]:
         price = prices.get(u["name"].lower())
         if not price:
             unpriced.append(u["name"])
             continue
-        entry = {**u, "chaos": price["chaos"], "divine": price.get("divine"), "listings": price.get("listings"),
-                 "scorePerChaos": round(u["score"] / max(price["chaos"], 1.0), 3)}
+        entry = {**u, unit: price[unit], "divine": price.get("divine"), "listings": price.get("listings"),
+                 f"scorePer{Unit}": round(u["score"] / max(price[unit], 1.0), 3)}
         if price.get("variant"):
             entry["pricedVariant"] = price["variant"]
-        if u["slot"] in ("Body Armour", "Weapon 1"):
+        if game == "poe1" and u["slot"] in ("Body Armour", "Weapon 1"):
             entry["priceNote"] = "unlinked price; a 6-link costs more"
         # replacing something far more valuable usually means PoB isn't counting what it does
         old = prices.get(str(u.get("replaces") or "").split(",")[0].strip().lower())
-        if old and old["chaos"] > 5 * max(price["chaos"], 1.0) and old["chaos"] > budget_chaos:
-            entry["replacesWorthChaos"] = old["chaos"]
+        if old and old[unit] > 5 * max(price[unit], 1.0) and old[unit] > budget_u:
+            entry[f"replacesWorth{Unit}"] = old[unit]
             entry["caution"] = ("replaces an item worth far more than this one: PoB is probably not counting "
                                 "everything it does, so this is left out of the plan")
-        (affordable if price["chaos"] <= budget_chaos else too_dear).append(entry)
-    plan = online.pick_within_budget([c for c in affordable if "caution" not in c], budget_chaos)
+        (affordable if price[unit] <= budget_u else too_dear).append(entry)
+    plan = online.pick_within_budget([c for c in affordable if "caution" not in c], budget_u, price=unit)
     together = None
     keys = list(dict.fromkeys([*found["weights"], "TotalEHP", "Life", "PhysicalMaximumHitTaken"]))
     while plan:
@@ -1452,7 +1470,7 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
                     if k in keys and isinstance(v, dict) and v.get("pct") is not None}
         if len(plan) == 1 or min(together.values(), default=0) >= -max_loss:
             break
-        plan = sorted(plan, key=lambda c: c["scorePerChaos"])[1:]
+        plan = sorted(plan, key=lambda c: c[f"scorePer{Unit}"])[1:]
     searches = []
     try:
         rare = _call("gear_upgrades", {"weights": weights, "slots": slots, "per_slot": 1})["upgrades"][:3]
@@ -1467,14 +1485,14 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
                                              max_price=budget, currency=currency)
             searches.append({"slot": r["slot"], "item": r["item"], "bestSingleMod": r["add"],
                              "replaces": r.get("replaces"), "score": r["score"],
-                             **online.trade_url(table["league"], query)})
+                             **online.trade_url(table["league"], query, game=game)})
         except PobError:
             continue
     return {
         "league": table["league"], "budget": budget, "currency": currency,
-        "budgetChaos": round(budget_chaos, 1), "chaosPerDivine": round(rate, 1) if rate else None,
+        f"budget{Unit}": round(budget_u, 1), f"{unit}PerDivine": round(per_divine, 1) if per_divine else None,
         "weights": found["weights"],
-        "plan": {"buy": plan, "totalChaos": round(sum(c["chaos"] for c in plan), 1),
+        "plan": {"buy": plan, f"total{Unit}": round(sum(c[unit] for c in plan), 1),
                  "statsTogetherPct": together} if plan else None,
         "uniquesWithinBudget": sorted(affordable, key=lambda c: -c["score"])[:top],
         "bestOverBudget": sorted(too_dear, key=lambda c: -c["score"])[:3],

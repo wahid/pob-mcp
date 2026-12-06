@@ -19,8 +19,16 @@ from .engine import PobError
 
 USER_AGENT = "pathofbuilding-mcp/0.5.4 (Path of Building MCP server; personal use)"
 NINJA = "https://poe.ninja/poe1/api/economy"
+NINJA2 = "https://poe.ninja/poe2/api/economy"
 POE = "https://www.pathofexile.com"
 UNIQUE_TYPES = ["UniqueWeapon", "UniqueArmour", "UniqueAccessory", "UniqueFlask", "UniqueJewel"]
+UNIQUE_TYPES2 = ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks", "UniqueJewels", "UniqueCharms"]
+# what prices are counted in: PoE1 trades in chaos, PoE2 in exalted orbs (both also divines)
+PRICE_UNIT = {"poe1": "chaos", "poe2": "exalted"}
+
+
+def _ninja(game: str) -> str:
+    return NINJA2 if game == "poe2" else NINJA
 CACHE_SECONDS = 15 * 60  # poe.ninja refreshes PoE1 data about every 15 minutes
 
 _cache: dict[str, tuple[float, object]] = {}
@@ -50,19 +58,19 @@ def _get_json(url: str, timeout: float = 20, cache: bool = True):
 # Leagues and prices (poe.ninja)
 # ---------------------------------------------------------------------------
 
-def current_league() -> str:
+def current_league(game: str = "poe1") -> str:
     """The current temporary challenge league, according to poe.ninja."""
-    leagues = _get_json(f"{NINJA}/leagues")
+    leagues = _get_json(f"{_ninja(game)}/leagues")
     if isinstance(leagues, list) and leagues:
         first = leagues[0]
         return first.get("name") or first.get("id")
     raise PobError("poe.ninja returned no leagues")
 
 
-def _league_id(league: str) -> str:
+def _league_id(league: str, game: str = "poe1") -> str:
     """poe.ninja wants its own league id; map a display name to it when possible."""
     try:
-        for lg in _get_json(f"{NINJA}/leagues"):
+        for lg in _get_json(f"{_ninja(game)}/leagues"):
             if league.lower() in (str(lg.get("name", "")).lower(), str(lg.get("id", "")).lower()):
                 return lg.get("id") or league
     except PobError:
@@ -70,69 +78,93 @@ def _league_id(league: str) -> str:
     return league
 
 
-def unique_prices(names: list[str], league: str | None = None) -> dict:
-    league = league or current_league()
-    lid = _league_id(league)
+def _unique_lines(league: str, game: str):
+    """poe.ninja's unique price lines, as (name, entry) with chaos/divine (and exalted for PoE2)."""
+    lid = _league_id(league, game)
+    for t in (UNIQUE_TYPES2 if game == "poe2" else UNIQUE_TYPES):
+        data = _get_json(f"{_ninja(game)}/stash/current/item/overview?league={urllib.parse.quote(lid)}&type={t}")
+        if game == "poe2":
+            # PoE2 lines carry one value in the league's primary currency, with rates to the others
+            core = data.get("core") or {}
+            primary, rates = core.get("primary") or "divine", core.get("rates") or {}
+
+            def conv(v, to):
+                if v is None:
+                    return None
+                if to == primary:
+                    return v
+                if primary == "divine":
+                    return v * rates[to] if to in rates else None
+                r_from = rates.get(primary)
+                return (v / r_from) if to == "divine" and r_from else (v / r_from * rates[to] if r_from and to in rates else None)
+        for line in data.get("lines", []):
+            if game == "poe2":
+                v = line.get("primaryValue")
+                entry = {"name": line.get("name"), "base": line.get("baseType"),
+                         "divine": _r(conv(v, "divine")), "exalted": _r(conv(v, "exalted")), "chaos": _r(conv(v, "chaos")),
+                         "listings": line.get("listingCount"), "variant": line.get("variant"), "links": None}
+            else:
+                entry = {"name": line.get("name"), "base": line.get("baseType"),
+                         "chaos": line.get("chaosValue"), "divine": line.get("divineValue"),
+                         "listings": line.get("listingCount"), "variant": line.get("variant"),
+                         "links": line.get("links")}
+            yield str(line.get("name", "")).lower(), entry
+
+
+def _r(v):
+    return round(v, 2) if isinstance(v, float) else v
+
+
+def unique_prices(names: list[str], league: str | None = None, game: str = "poe1") -> dict:
+    league = league or current_league(game)
+    unit = PRICE_UNIT[game]
     wanted = {n.lower(): n for n in names}
     found: dict[str, dict] = {}
-    for t in UNIQUE_TYPES:
-        if len(found) == len(wanted):
-            break
-        data = _get_json(f"{NINJA}/stash/current/item/overview?league={urllib.parse.quote(lid)}&type={t}")
-        for line in data.get("lines", []):
-            key = str(line.get("name", "")).lower()
-            if key in wanted:
-                entry = {
-                    "name": line.get("name"), "base": line.get("baseType"),
-                    "chaos": line.get("chaosValue"), "divine": line.get("divineValue"),
-                    "listings": line.get("listingCount"), "variant": line.get("variant"),
-                    "links": line.get("links"),
-                }
-                prev = found.get(key)
-                # Prefer the unlinked/base variant: the cheapest common listing
-                if prev is None or (line.get("links") or 0) < (prev.get("links") or 0):
-                    found[key] = entry
+    for key, entry in _unique_lines(league, game):
+        if key in wanted:
+            prev = found.get(key)
+            # Prefer the unlinked/base variant: the cheapest common listing
+            if prev is None or (entry.get("links") or 0) < (prev.get("links") or 0):
+                found[key] = entry
     missing = [wanted[k] for k in wanted if k not in found]
-    return {"league": league, "prices": list(found.values()), "notFound": missing,
+    return {"league": league, "prices": list(found.values()), "notFound": missing, "unit": unit,
             "source": "poe.ninja (prices update about every 15 minutes)"}
 
 
-def unique_price_table(league: str | None = None) -> dict:
-    """Every unique poe.ninja prices in a league: {lower-case name: cheapest listing entry}.
-    Linked (5/6-link) listings are skipped, so body armours and two-handers are priced unlinked."""
-    league = league or current_league()
-    lid = _league_id(league)
+def unique_price_table(league: str | None = None, game: str = "poe1") -> dict:
+    """Every unique poe.ninja prices in a league: {lower-case name: cheapest listing entry},
+    with "price" in the game's trading unit (chaos for PoE1, exalted for PoE2). Linked (5/6-link)
+    PoE1 listings are skipped, so body armours and two-handers are priced unlinked."""
+    league = league or current_league(game)
+    unit = PRICE_UNIT[game]
     table: dict[str, dict] = {}
-    for t in UNIQUE_TYPES:
-        data = _get_json(f"{NINJA}/stash/current/item/overview?league={urllib.parse.quote(lid)}&type={t}")
-        for line in data.get("lines", []):
-            if (line.get("links") or 0) >= 5 or line.get("chaosValue") is None:
-                continue
-            key = str(line.get("name", "")).lower()
-            prev = table.get(key)
-            if prev is None or line["chaosValue"] < prev["chaos"]:
-                table[key] = {"chaos": line.get("chaosValue"), "divine": line.get("divineValue"),
-                              "listings": line.get("listingCount"), "variant": line.get("variant")}
-    return {"league": league, "prices": table}
+    for key, e in _unique_lines(league, game):
+        if (e.get("links") or 0) >= 5 or e.get(unit) is None:
+            continue
+        prev = table.get(key)
+        if prev is None or e[unit] < prev["price"]:
+            table[key] = {"price": e[unit], "chaos": e.get("chaos"), "divine": e.get("divine"),
+                          "exalted": e.get("exalted"), "listings": e.get("listings"), "variant": e.get("variant")}
+    return {"league": league, "prices": table, "unit": unit}
 
 
-def pick_within_budget(candidates: list[dict], budget: float) -> list[dict]:
+def pick_within_budget(candidates: list[dict], budget: float, price: str = "chaos") -> list[dict]:
     """One upgrade per slot within the budget (an item is used once). Two greedy orders are
-    tried, most score first and most score per chaos first, and the set with more total score
+    tried, most score first and most score per price first, and the set with more total score
     wins: the first is right when money is plentiful, the second when it is tight.
-    Candidates need slot, name, score and chaos."""
+    Candidates need slot, name, score and the `price` field."""
     def greedy(key):
         chosen, slots, names, spent = [], set(), set(), 0.0
         for c in sorted(candidates, key=key, reverse=True):
-            if c["slot"] in slots or c["name"] in names or spent + c["chaos"] > budget:
+            if c["slot"] in slots or c["name"] in names or spent + c[price] > budget:
                 continue
             chosen.append(c)
             slots.add(c["slot"])
             names.add(c["name"])
-            spent += c["chaos"]
+            spent += c[price]
         return chosen
 
-    plans = [greedy(lambda c: c["score"]), greedy(lambda c: c["score"] / max(c["chaos"], 1.0))]
+    plans = [greedy(lambda c: c["score"]), greedy(lambda c: c["score"] / max(c[price], 1.0))]
     return max(plans, key=lambda p: sum(c["score"] for c in p))
 
 
@@ -140,13 +172,17 @@ def pick_within_budget(candidates: list[dict], budget: float) -> list[dict]:
 # Trade-site search links
 # ---------------------------------------------------------------------------
 
-def trade_url(league: str, query: dict, realm: str = "pc") -> dict:
-    """Two forms of the same search: PoB's compressed form and the plain ?q= form."""
+def trade_url(league: str, query: dict, realm: str = "pc", game: str = "poe1") -> dict:
+    """Two forms of the same search: PoB's compressed form and the plain ?q= form.
+    PoE2 searches go to the PoE2 trade site (trade2, realm poe2)."""
     payload = json.dumps(query, separators=(",", ":"))
     encoded = base64.b64encode(gzip.compress(payload.encode("utf-8"))).decode("ascii")
     encoded = encoded.replace("+", "-").replace("/", "_")
     lg = urllib.parse.quote(league, safe="")
-    root = f"{POE}/trade/search" + ("" if realm == "pc" else f"/{realm}")
+    if game == "poe2":
+        root = f"{POE}/trade2/search/poe2"
+    else:
+        root = f"{POE}/trade/search" + ("" if realm == "pc" else f"/{realm}")
     return {
         "url": f"{root}/{lg}/{encoded}",
         "url_plain": f"{root}/{lg}?q={urllib.parse.quote(payload, safe='')}",
@@ -315,7 +351,8 @@ def _snapshot(league: str | None, kind: str) -> dict:
     state = _get_json("https://poe.ninja/poe1/api/data/index-state")
     snaps = [s for s in state.get("snapshotVersions", []) if s.get("type") == kind]
     if not snaps:
-        raise PobError(f"poe.ninja has no '{kind}' build snapshots")
+        raise PobError("poe.ninja's ladder data isn't available in the form this tool reads (its "
+                       "undocumented build API has changed), so ladder tools can't be used right now")
     if league:
         want = league.lower()
         for s in snaps:

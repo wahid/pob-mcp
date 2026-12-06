@@ -17,6 +17,15 @@ item mods. Read them live: `search_gems`, `list_ascendancy_notables`, `list_keys
 `price_check`. If you are unsure whether something still exists or still works the
 way you remember, check it with a tool before building on it.
 
+**Path of Exile 2.** The tools also run PoB for PoE2 when the server has it set up:
+`load_build` picks the game from the build, `new_build` takes `game: "poe2"`, and
+`get_build_summary` reports `game`. The reference files below are written for PoE1, so on a
+PoE2 build treat their benchmarks and named items as PoE1 examples and read everything
+from the tools. PoE2 differences that matter while building: points are level − 1 + 24;
+attribute nodes need a choice (`set_attribute`, or `attribute` on `allocate_node`, and the
+optimiser picks them); weapon-set passives are separate per set; prices are in exalted orbs;
+there are no cluster or timeless jewels to plan around.
+
 ## Reference files (read when the step needs them)
 
 - `references/damage-scaling.md`: damage formula, buckets, hits vs ailments vs DoT,

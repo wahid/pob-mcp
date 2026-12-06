@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2).
+- Set `POB2_PATH` (or `--pob2-path`, or clone to `~/PathOfBuilding-PoE2`). One server runs
+  both games: a loaded build picks its game, and `new_build` takes `game: "poe2"`.
+- PoB for PoE2's Lua extensions (`?.`, `continue`, `+=` after `then`, `|a| -> expr`) are
+  rewritten so it runs on the LuaJIT that ships with lupa.
+- Summary, warnings and the optimiser count PoE2 points (level − 1 + 24 quest points) and
+  weapon-set passives once; weapon-set passives are kept fixed by the optimiser.
+- Attribute nodes: `set_attribute` edit and an `attribute` field on `allocate_node` /
+  `allocate_path`; `optimize_tree` and `plan_leveling` choose Strength, Dexterity or
+  Intelligence for each one.
+- Gems with the same name in PoE2 (main-hand and off-hand variants) resolve to the main one,
+  and a group's other gems no longer block an edit.
+- Prices from poe.ninja's PoE2 economy (exalted, divine, chaos); `budget_upgrades` budgets in
+  exalted by default and accepts `currency: "exalted"`; trade links use the PoE2 trade site.
+- PoE1-only tools (timeless jewels, cluster jewels, character import) say so on a PoE2 build.
+- `popular_builds` and `load_ladder_build` explain that poe.ninja's build data can't be read
+  (its API changed) instead of a cryptic error.
+
 ## 0.5.4
 
 - `find_timeless_jewel` no longer fails on builds whose attribute requirements PoB doesn't

@@ -1,13 +1,15 @@
 # pob-mcp — Path of Building MCP server
 
-An MCP server that runs **Path of Building Community** (Path of Exile 1) headlessly, so Claude
-(or any MCP client) can read builds, get real PoB numbers, test changes and export the result.
+An MCP server that runs **Path of Building Community** headlessly, for **Path of Exile 1** and
+**Path of Exile 2**, so Claude (or any MCP client) can read builds, get real PoB numbers, test
+changes and export the result.
 
 ```
 pip install pathofbuilding-mcp
 ```
 
-It also needs a checkout of the Path of Building source; see [Setup](#setup).
+It also needs a checkout of the Path of Building source (PoB for PoE1, PoB for PoE2, or both);
+see [Setup](#setup).
 
 It doesn't re-implement any game math: it boots PoB's own Lua code inside an embedded LuaJIT
 (via [`lupa`](https://pypi.org/project/lupa/)), so every number matches what the PoB app shows
@@ -100,9 +102,9 @@ Used by `compare_changes` and `apply_changes`. Several edits can go in one call.
 | Area | Operations |
 |---|---|
 | Character | `set_class`, `set_ascendancy`, `set_level` |
-| Passive tree | `allocate_node` (shortest path; works for ascendancy nodes and jewel sockets), `allocate_path` (exactly the listed nodes, e.g. a route from `find_routes`), `deallocate_node`, `set_mastery` |
+| Passive tree | `allocate_node` (shortest path; works for ascendancy nodes and jewel sockets), `allocate_path` (exactly the listed nodes, e.g. a route from `find_routes`), `deallocate_node`, `set_mastery`, `set_attribute` (PoE2: Strength, Dexterity or Intelligence on attribute nodes; `allocate_node`/`allocate_path` also take `attribute`) |
 | Tree specs | `add_tree_spec`, `switch_tree_spec`, `rename_tree_spec`, `delete_tree_spec` |
-| Cluster jewels | `create_cluster_jewel` (socket, enchant, passive count, notables; validated against what can roll, then allocated) |
+| Cluster jewels | `create_cluster_jewel` (PoE1; socket, enchant, passive count, notables; validated against what can roll, then allocated) |
 | Anoints | `anoint` (any anointable notable on the amulet) |
 | Item sets | `add_item_set`, `switch_item_set`, `rename_item_set`, `delete_item_set` |
 | Config sets | `add_config_set` (with values), `switch_config_set`, `rename_config_set`, `delete_config_set` |
@@ -153,6 +155,34 @@ Gem names work with or without the "Support" suffix.
 `POB_PATH` can point at the checkout or its `src` folder; `--pob-path` works too. If unset, the
 server looks in `~/PathOfBuilding`.
 
+### Path of Exile 2
+
+Clone PoB for PoE2 as well and point `POB2_PATH` (or `--pob2-path`) at it; if unset, the server
+looks in `~/PathOfBuilding-PoE2`:
+
+```
+git clone https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2
+```
+
+```json
+"env": { "POB_PATH": "C:\\Users\\you\\PathOfBuilding",
+         "POB2_PATH": "C:\\Users\\you\\PathOfBuilding-PoE2" }
+```
+
+One server handles both games. Loading a build picks the game from the build itself (PoE2
+exports are `<PathOfBuilding2>`), and `new_build` takes `game: "poe2"`. Either checkout can be
+left out if you only play one game. The same tools work on PoE2 builds, with these differences:
+
+- Points are level − 1 plus 24 from quests. Weapon-set passives are reported per set
+  (`weaponSetPassives`) and count once.
+- Attribute nodes (+5 to one of Strength, Dexterity or Intelligence) are picked with
+  `set_attribute` or the `attribute` field of `allocate_node`; `optimize_tree` and
+  `plan_leveling` choose the picks themselves, and weapon-set passives are left alone.
+- Prices are in exalted orbs (with divine and chaos), `budget_upgrades` budgets in exalted by
+  default, and trade links open the PoE2 trade site.
+- Not available for PoE2: `find_timeless_jewel` and `list_cluster_jewel_options` (PoB for PoE2
+  has no seed data or cluster jewels), `import_character`, and the poe.ninja ladder tools.
+
 ## Example prompts
 
 - "Load https://pobb.in/xxxx and tell me my weakest defensive layer."
@@ -194,6 +224,8 @@ MCP client ⇄ stdio ⇄ server.py (FastMCP/MCPServer)
 
 - PoB's bundled LuaJIT accepts compound assignment (`x += 1`, `s ..= t`). Stock LuaJIT
   doesn't, so those lines are rewritten on load. Only files that fail to parse are touched.
+- PoB for PoE2 also uses safe navigation (`a?.b`), `continue` in loops and short lambdas
+  (`|a| -> expr`); these are rewritten the same way (`(a or {}).b`, `goto`, `function`).
 - PoB's C `lua-utf8` module is replaced with stdlib string functions (only used for
   thousands separators and text-box caret movement).
 - `Inflate`/`Deflate` use Python's zlib.
@@ -306,17 +338,18 @@ POB_PATH=/path/to/PathOfBuilding pytest            # offline tests (~1 min)
 POB_PATH=/path/to/PathOfBuilding pytest -m online  # poe.ninja check
 ```
 
+Add `POB2_PATH=/path/to/PathOfBuilding-PoE2` to run the PoE2 tests too (skipped without it).
+
 The suite drives PoB through every tool area using test builds that ship with PoB, plus one
 test that starts the real server over stdio. `.github/workflows/test.yml` runs it on every push
 and weekly against the latest PoB, so a league update that breaks something shows up quickly.
 
 ## Limitations
 
-- `popular_builds` reads poe.ninja's undocumented build API (protobuf search results and
-  binary string dictionaries). It works against the site as of November 2026 and may need
-  updating if poe.ninja changes its format; errors then say the format changed.
-
-- PoE1 / PoB Community only (not PoB for PoE2).
+- `popular_builds` and `load_ladder_build` read poe.ninja's undocumented build API, which
+  changed in December 2026; until they're updated they stop with a message saying so.
+- PoE2 support covers what PoB for PoE2 models; see [Path of Exile 2](#path-of-exile-2) for
+  the tools that are PoE1 only.
 - No character import from the PoE website (load a build code or XML instead).
 - Glorious Vanity isn't supported by `find_timeless_jewel` yet (its passives roll values per seed); `equip_timeless` can still equip one by seed
   with `equip_item`.

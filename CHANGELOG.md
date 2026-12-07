@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2).
 - Set `POB2_PATH` (or `--pob2-path`, or clone to `~/PathOfBuilding-PoE2`). One server runs

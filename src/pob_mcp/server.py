@@ -12,7 +12,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 try:  # MCP Python SDK 2.x
     from mcp.server.mcpserver import MCPServer as FastMCP
@@ -30,7 +30,18 @@ ORIG_CWD = Path.cwd()  # the engine chdirs into PoB's src folder
 mcp = FastMCP(
     "path-of-building",
     instructions=(
-        "Tools for Path of Building Community (Path of Exile 1). Load a build first with "
+        "Tools for Path of Building Community, for Path of Exile 1 (game \"poe1\") and Path of "
+        "Exile 2 (\"poe2\"). WHICH GAME: decide it before the first call and keep it. A loaded "
+        "build decides it (results say \"game\"). Otherwise read the conversation: Path of Exile 2 "
+        "if the user names PoE2 or its classes and terms (Warrior, Sorceress, Mercenary, Monk, "
+        "Huntress, Druid, ascendancies like Stormweaver, Chronomancer, Invoker, Titan, Spirit, "
+        "weapon sets, exalted-orb prices, uncut gems, charms); Path of Exile 1 if they name PoE1 "
+        "or its terms (Witch, Shadow, Templar, Duelist, Scion, Marauder, cluster jewels, timeless "
+        "jewels, chaos-orb prices, Awakened gems, bandits). If it is still unclear, ask the user "
+        "before calling tools. Pass that game as `game` to lookup tools (search_gems, "
+        "search_uniques, list_classes, ...) and new_build; if a result's \"game\" is not the one "
+        "the user means, redo the call with the right game. "
+        "Load a build first with "
         "load_build (share code, pobb.in / pastebin / poe.ninja link, XML, or .xml file path). "
         "Use compare_changes to test ideas without changing the build, apply_changes to keep "
         "them, undo_last_change to roll back, and export_build to get a share code. "
@@ -47,8 +58,8 @@ mcp = FastMCP(
         "evaluate_scenarios and compare_builds help explain a build; plan_leveling makes "
         "leveling trees; render_tree draws the tree. Item sets and config sets keep alternatives "
         "(budget gear, mapping vs boss); rank_anoints and create_cluster_jewel cover anoints and "
-        "cluster jewels; create_flask equips magic flasks; popular_builds shows what ladder players "
-        "run (poe.ninja); read_build_guide (or the design_build / review_build prompts) gives the "
+        "cluster jewels (PoE1); create_flask equips magic flasks; popular_builds shows what PoE1 "
+        "ladder players run; read_build_guide (or the design_build / review_build prompts) gives the "
         "build-design method to follow when creating or judging a build; "
         "list_saved_builds / load_saved_build / watch_builds_folder work with "
         "PoB's own Builds folder. "
@@ -156,11 +167,45 @@ def _only_poe1(feature: str, why: str = "") -> None:
                        f"The current build is for {GAME_NAMES[engine.game]}.")
 
 
+Game = Literal["poe1", "poe2"]
+GameArg = Annotated[Optional[Game], Field(
+    description='"poe1" (Path of Exile 1) or "poe2" (Path of Exile 2): the game the user is asking '
+                'about. Defaults to the loaded build\'s game; give it whenever no build is loaded.')]
+
+
+def _engine_for(game: str | None) -> PobEngine:
+    """`game`'s engine for a lookup, without making it the active one (the loaded build stays)."""
+    if game is None or (engine is not None and engine.game == game):
+        return _engine()
+    e = engines.get(game)
+    if e is None:
+        try:
+            e = PobEngine(None, game)
+            e.game  # finds the checkout or raises with setup instructions
+        except PobError as exc:
+            raise PobError(f"{GAME_NAMES[game]} isn't set up: {exc}") from exc
+        engines[game] = e
+    return e
+
+
+def _with_game(res: Any, e: PobEngine) -> Any:
+    """Every result says which game it is about, so a wrong guess is easy to notice."""
+    if isinstance(res, dict) and "game" not in res:
+        res = {"game": e.game, **res}
+    return res
+
+
 def _call(method: str, params: dict | None = None, need_build: bool = True) -> Any:
     e = _engine()
     if need_build:
         e.require_build()
-    return e.call(method, params)
+    return _with_game(e.call(method, params), e)
+
+
+def _lookup(method: str, params: dict | None = None, game: str | None = None) -> Any:
+    """Game data that needs no build, from `game` (default: the current game)."""
+    e = _engine_for(game)
+    return _with_game(e.call(method, params), e)
 
 
 # ---------------------------------------------------------------------------
@@ -443,12 +488,12 @@ def get_passive_tree(include_nodes: bool = False) -> dict:
 
 @mcp.tool()
 def find_passive_nodes(query: str, search_stats: bool = False, include_small: bool = False,
-                       limit: int = 25) -> dict:
+                       limit: int = 25, game: GameArg = None) -> dict:
     """Search notables, keystones, jewel sockets (and your ascendancy's nodes) by name, or by stat text
     with search_stats=true. Unallocated results come first, sorted by how many points
     the path from your current tree costs (pathCost)."""
-    return _call("find_nodes", {"query": query, "search_stats": search_stats,
-                                "include_small": include_small, "limit": limit}, need_build=False)
+    return _lookup("find_nodes", {"query": query, "search_stats": search_stats,
+                                "include_small": include_small, "limit": limit}, game=game)
 
 
 @mcp.tool()
@@ -459,10 +504,10 @@ def get_config(filter: str | None = None) -> dict:
 
 
 @mcp.tool()
-def list_config_options(query: str) -> dict:
+def list_config_options(query: str, game: GameArg = None) -> dict:
     """Search all available Configuration options by variable name or label, with their
     type and allowed choices. Use the `var` with a set_config edit."""
-    return _call("config_options", {"query": query}, need_build=False)
+    return _lookup("config_options", {"query": query}, game=game)
 
 
 # ---------------------------------------------------------------------------
@@ -583,38 +628,38 @@ def get_warnings() -> dict:
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-def list_classes() -> dict:
+def list_classes(game: GameArg = None) -> dict:
     """All classes with their ascendancies and starting attributes."""
-    return _call("list_classes", need_build=False)
+    return _lookup("list_classes", game=game)
 
 
 @mcp.tool()
 def search_gems(query: str = "", tags: list[str] | None = None, support: bool | None = None,
-                include_vaal: bool = False, limit: int = 30) -> dict:
+                include_vaal: bool = False, limit: int = 30, game: GameArg = None) -> dict:
     """Search skill and support gems by name or tag text, e.g. query="lightning",
     tags=["Bow", "Projectile"], support=true for supports only. Returns tags, main
     attribute and a description."""
-    return _call("search_gems", {"query": query, "tags": tags, "support": support,
-                                 "include_vaal": include_vaal, "limit": limit}, need_build=False)
+    return _lookup("search_gems", {"query": query, "tags": tags, "support": support,
+                                 "include_vaal": include_vaal, "limit": limit}, game=game)
 
 
 @mcp.tool()
 def search_uniques(query: str = "", item_type: str | None = None, search_mods: bool = False,
-                   include_mods: bool = True, limit: int = 20) -> dict:
+                   include_mods: bool = True, limit: int = 20, game: GameArg = None) -> dict:
     """Search PoB's unique item database by name or base; with search_mods=true also by mod
     text (e.g. "critical strike chance"). item_type filters by type, e.g. "Boots", "Bow",
     "Jewel", "Ring". Equip results with an equip_unique edit."""
-    return _call("search_uniques", {"query": query, "item_type": item_type,
+    return _lookup("search_uniques", {"query": query, "item_type": item_type,
                                     "search_mods": search_mods, "include_mods": include_mods,
-                                    "limit": limit}, need_build=False)
+                                    "limit": limit}, game=game)
 
 
 @mcp.tool()
-def search_item_bases(query: str = "", item_type: str | None = None, limit: int = 25) -> dict:
+def search_item_bases(query: str = "", item_type: str | None = None, limit: int = 25, game: GameArg = None) -> dict:
     """Search item base types (for create_rare) by name and/or type, e.g. item_type="Bow",
     "Body Armour", "Ring", "Jewel". Highest level bases first, with implicits, defences or
     weapon stats."""
-    return _call("search_item_bases", {"query": query, "item_type": item_type, "limit": limit}, need_build=False)
+    return _lookup("search_item_bases", {"query": query, "item_type": item_type, "limit": limit}, game=game)
 
 
 @mcp.tool()
@@ -662,11 +707,11 @@ def find_routes(
 
 
 @mcp.tool()
-def list_mastery_effects(node: str | None = None) -> dict:
+def list_mastery_effects(node: str | None = None, game: GameArg = None) -> dict:
     """Mastery effects. With `node` (e.g. "Life Mastery"), the options for that mastery;
     without, every mastery you can allocate right now (adjacent to an allocated notable).
     Each mastery costs one passive point. Apply with a set_mastery edit."""
-    return _call("list_mastery_effects", {"node": node}, need_build=False)
+    return _lookup("list_mastery_effects", {"node": node}, game=game)
 
 
 @mcp.tool()
@@ -879,14 +924,13 @@ async def optimize_tree(
 
 @mcp.tool()
 def list_item_mods(base: str, item_level: int = 86, mod_type: Literal["Prefix", "Suffix"] | None = None,
-                   query: str | None = None, tiers: int = 3, include_crafted: bool = False) -> dict:
+                   query: str | None = None, tiers: int = 3, include_crafted: bool = False, game: GameArg = None) -> dict:
     """Mods that can actually roll on an item base, grouped by mod group with their best tiers
     (tier 1 = best) and mod ids. Filter with mod_type and query (e.g. "resist", "life").
     Use the ids in a create_rare edit's `affixes` for items that can exist in the game: max 3
     prefixes and 3 suffixes (2+2 on jewels), one mod per group."""
-    return _call("list_item_mods", {"base": base, "item_level": item_level, "mod_type": mod_type,
-                                    "query": query, "tiers": tiers, "include_crafted": include_crafted},
-                 need_build=False)
+    return _lookup("list_item_mods", {"base": base, "item_level": item_level, "mod_type": mod_type,
+                                    "query": query, "tiers": tiers, "include_crafted": include_crafted}, game=game)
 
 
 @mcp.tool()
@@ -937,18 +981,7 @@ def trade_search(slot: str, weights: dict[str, float] | None = None, base: str |
 
 
 def _poe1_engine() -> PobEngine:
-    """The PoE1 engine for lookups, without making it the active one (keeps the current build)."""
-    if engine is not None and engine.game == "poe1":
-        return engine
-    e = engines.get("poe1")
-    if e is None:
-        try:
-            e = PobEngine(None, "poe1")
-            e.game
-        except PobError as exc:
-            raise PobError(f"Path of Exile 1 isn't set up: {exc}") from exc
-        engines["poe1"] = e
-    return e
+    return _engine_for("poe1")
 
 
 def _class_names(e: PobEngine) -> list[str]:
@@ -1086,9 +1119,9 @@ async def load_ladder_build(ascendancy: str | None = None, skill: str | None = N
 
 
 @mcp.tool()
-def price_check(names: list[str] | None = None, league: str | None = None) -> dict:
+def price_check(names: list[str] | None = None, league: str | None = None, game: GameArg = None) -> dict:
     """Current poe.ninja prices for unique items by name: chaos and divine for Path of Exile 1,
-    exalted, divine and chaos for Path of Exile 2 (the game of the loaded build). With no names,
+    exalted, divine and chaos for Path of Exile 2 (`game`, default the loaded build's). With no names,
     prices every unique equipped in the build and gives the total. `league` defaults to the
     current challenge league."""
     total = None
@@ -1098,8 +1131,9 @@ def price_check(names: list[str] | None = None, league: str | None = None) -> di
         if not names:
             return {"prices": [], "note": "No uniques equipped"}
         total = True
-    game = _engine().game
+    game = game or _engine().game
     res = online.unique_prices(names, league, game=game)
+    res["game"] = game
     if total:
         res["totalChaos"] = round(sum(p.get("chaos") or 0 for p in res["prices"]), 1)
         res["totalDivine"] = round(sum(p.get("divine") or 0 for p in res["prices"]), 2)
@@ -1598,18 +1632,18 @@ def audit_config(stats: list[str] | None = None) -> dict:
 
 
 @mcp.tool()
-def list_ascendancy_notables(ascendancy: str | None = None) -> dict:
+def list_ascendancy_notables(ascendancy: str | None = None, game: GameArg = None) -> dict:
     """Every ascendancy's notables with their exact stats for the current PoB version, grouped
     by class (or one ascendancy). Bloodline ascendancies are listed too. The full list is large
     (~9k tokens); pass `ascendancy` when you only need one."""
-    return _call("ascendancy_notables", {"ascendancy": ascendancy}, need_build=False)
+    return _lookup("ascendancy_notables", {"ascendancy": ascendancy}, game=game)
 
 
 @mcp.tool()
-def list_keystones() -> dict:
+def list_keystones(game: GameArg = None) -> dict:
     """All keystones on the passive tree with their exact stats, plus whether each is allocated
     and its path cost from the current tree."""
-    return _call("keystones", need_build=False)
+    return _lookup("keystones", game=game)
 
 
 # ---------------------------------------------------------------------------

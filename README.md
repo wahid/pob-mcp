@@ -170,7 +170,12 @@ git clone https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2
 ```
 
 One server handles both games. Loading a build picks the game from the build itself (PoE2
-exports are `<PathOfBuilding2>`), and `new_build` takes `game: "poe2"`. Either checkout can be
+exports are `<PathOfBuilding2>`), and `new_build` takes `game: "poe2"`. Lookup tools that need no
+build (`search_gems`, `search_uniques`, `search_item_bases`, `list_classes`, `list_keystones`,
+`find_passive_nodes`, `list_item_mods`, `price_check`, ...) take `game` too and answer for that game
+without touching the loaded build. Every result carries a `game` field, and the server's
+instructions tell the model how to tell the games apart (classes, currencies, mechanics) and to
+ask when it can't. Either checkout can be
 left out if you only play one game. The same tools work on PoE2 builds, with these differences:
 
 - Points are level − 1 plus 24 from quests. Weapon-set passives are reported per set

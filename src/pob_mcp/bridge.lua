@@ -40,6 +40,10 @@ end
 -- `s ..= "x"`). Stock LuaJIT does not, so rewrite those lines on load.
 local raw_loadfile = loadfile
 local function fixCompound(src)
+	-- mid-line forms after a keyword: `then depth += 1 elseif`, `do line += 1 end`
+	for _, kw in ipairs({ "then", "do", "else" }) do
+		src = src:gsub("(%f[%w]" .. kw .. "%s+)([%a_][%w_%.]*)%s*([%+%-%*/])=%s*([%w_%.]+)", "%1%2 = %2 %3 (%4)")
+	end
 	return (src:gsub("([\n\r])([ \t]*)([%a_][%w_%.%[%]\"']*)[ \t]*(%.%.)=[ \t]*([^\n\r]+)", "%1%2%3 = %3 %4 (%5)")
 		:gsub("([\n\r])([ \t]*)([%a_][%w_%.%[%]\"']*)[ \t]*([%+%-%*/%%%^])=[ \t]*([^\n\r]+)", "%1%2%3 = %3 %4 (%5)"))
 end
@@ -50,13 +54,220 @@ local function readAll(name)
 	h:close()
 	return s
 end
+-- PoB for PoE2 also uses safe navigation (`a?.b`, `a?.[k]`), which stock LuaJIT lacks:
+-- rewrite it to `(a or {}).b` / `(a or {})[k]` outside string literals and comments.
+-- Safe navigation: `a?.b`, `a?.[k]`, and method calls `a?:m()` / `a?.:m()`, where the operand
+-- can be any primary expression (`(x or y)?.:lower()`, `f(x).y?.z`). Fields become
+-- `(a or {}).b`; method calls go through an object whose methods all return nil.
+__pob_nilobj = setmetatable({}, { __index = function() return function() return nil end end })
+local function fixSafeNav(src)
+	-- a copy with string and comment contents blanked, so positions line up but `?`, brackets
+	-- and quotes inside literals are ignored
+	local mask, i, n = {}, 1, #src
+	while i <= n do
+		local c = src:sub(i, i)
+		local lit_end, keep = nil, 0
+		if c == '"' or c == "'" then
+			local j = i + 1
+			while j <= n do
+				local d = src:sub(j, j)
+				if d == "\\" then j = j + 2
+				elseif d == c or d == "\n" then break
+				else j = j + 1 end
+			end
+			lit_end, keep = math.min(j, n), 1
+		elseif c == "[" and src:match("^%[=*%[", i) then
+			local eq = src:match("^%[(=*)%[", i)
+			local _, e = src:find("]" .. eq .. "]", i, true)
+			lit_end, keep = e or n, 1
+		elseif c == "-" and src:sub(i, i + 1) == "--" then
+			local eq = src:match("^%-%-%[(=*)%[", i)
+			local e
+			if eq then
+				_, e = src:find("]" .. eq .. "]", i, true)
+			else
+				e = (src:find("\n", i, true) or n + 1) - 1
+			end
+			lit_end = e or n
+		end
+		if lit_end then
+			-- strings keep their quotes (so they still read as an operand); comments go blank
+			local len = lit_end - i + 1
+			if keep == 1 and len >= 2 then
+				mask[#mask + 1] = c .. ("_"):rep(len - 2) .. src:sub(lit_end, lit_end)
+			else
+				mask[#mask + 1] = src:sub(i, lit_end):gsub("[^\n]", " ")
+			end
+			i = lit_end + 1
+		else
+			mask[#mask + 1] = c
+			i = i + 1
+		end
+	end
+	local m = table.concat(mask)
+	if not m:find("?", 1, true) then return src end
+	local closer = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+	local function operandStart(q)
+		local j = q - 1
+		while j >= 1 do
+			local c = m:sub(j, j)
+			if closer[c] then
+				local depth, open = 0, closer[c]
+				while j >= 1 do
+					local d = m:sub(j, j)
+					if d == c then depth = depth + 1 elseif d == open then depth = depth - 1 end
+					if depth == 0 then break end
+					j = j - 1
+				end
+				j = j - 1
+			elseif c == '"' or c == "'" then
+				local k = j - 1
+				while k >= 1 and m:sub(k, k) ~= c do k = k - 1 end
+				j = k - 1
+			elseif c:match("[%w_%.:]") then
+				j = j - 1
+			else
+				break
+			end
+		end
+		return j + 1
+	end
+	local function edit(str, s, q, skip, open, close)
+		return str:sub(1, s - 1) .. open .. str:sub(s, q - 1) .. close .. str:sub(q + skip)
+	end
+	local guard = 0
+	while true do
+		local q = m:find("?", 1, true)
+		if not q or guard > 10000 then break end
+		guard = guard + 1
+		local after = m:sub(q + 1, q + 2)
+		local skip, close
+		if after == ".:" then skip, close = 2, " or __pob_nilobj)"      -- a?.:m()  -> (a or nil-obj):m()
+		elseif after:sub(1, 1) == ":" then skip, close = 1, " or __pob_nilobj)" -- a?:m()
+		elseif after:sub(1, 1) == "." then skip, close = 1, " or {})"   -- a?.b / a?.[k]
+		else break end
+		local s = operandStart(q)
+		if after == ".[" then skip = 2 end   -- a?.[k] -> (a or {})[k]
+		src = edit(src, s, q, skip, "(", close)
+		m = edit(m, s, q, skip, "(", close)
+	end
+	return src
+end
+
+-- ...and `continue` inside loops: `goto __continue_N` with `::__continue_N::` placed just
+-- before the loop's closing `end` (LuaJIT allows jumping past locals to the end of a block).
+local function fixContinue(src)
+	local i, n = 1, #src
+	local stack, edits, counter = {}, {}, 0
+	local prevTok
+	while i <= n do
+		local c = src:sub(i, i)
+		if c:match("%s") then
+			i = i + 1
+		elseif c == "-" and src:sub(i, i + 1) == "--" then
+			local eq = src:match("^%-%-%[(=*)%[", i)
+			if eq then
+				local _, e = src:find("]" .. eq .. "]", i, true)
+				i = (e or n) + 1
+			else
+				i = (src:find("\n", i, true) or n) + 1
+			end
+		elseif c == '"' or c == "'" then
+			local j = i + 1
+			while j <= n do
+				local d = src:sub(j, j)
+				if d == "\\" then j = j + 2
+				elseif d == c or d == "\n" then break
+				else j = j + 1 end
+			end
+			i = j + 1
+			prevTok = "str"
+		elseif c == "[" and src:match("^%[=*%[", i) then
+			local eq = src:match("^%[(=*)%[", i)
+			local _, e = src:find("]" .. eq .. "]", i, true)
+			i = (e or n) + 1
+			prevTok = "str"
+		elseif c:match("[%a_]") then
+			local s0, e0 = src:find("^[%a_][%w_]*", i)
+			local word = src:sub(s0, e0)
+			-- `x.continue`, `::continue::` and an existing `goto continue` are not the keyword
+			local isField = prevTok == "." or prevTok == ":" or prevTok == "goto"
+			if not isField then
+				if word == "function" or word == "if" then
+					stack[#stack + 1] = { kind = word }
+				elseif word == "while" or word == "for" then
+					stack[#stack + 1] = { kind = "pending" }
+				elseif word == "do" then
+					local top = stack[#stack]
+					if top and top.kind == "pending" then top.kind = "loop" else stack[#stack + 1] = { kind = "do" } end
+				elseif word == "repeat" then
+					stack[#stack + 1] = { kind = "repeat" }
+				elseif word == "end" or word == "until" then
+					local top = table.remove(stack)
+					if top and top.label then
+						edits[#edits + 1] = { pos = s0, text = "::" .. top.label .. ":: " }
+					end
+				elseif word == "continue" and src:sub(e0 + 1):match("^%s*[^%s=]") ~= nil
+					and not src:sub(e0 + 1):match("^%s*=[^=]") then
+					local loop
+					for k = #stack, 1, -1 do
+						local b = stack[k]
+						if b.kind == "loop" or b.kind == "repeat" then loop = b break end
+						if b.kind == "function" then break end
+					end
+					if loop then
+						if not loop.label then counter = counter + 1 loop.label = "__continue_" .. counter end
+						edits[#edits + 1] = { pos = s0, len = #word, text = "goto " .. loop.label }
+					end
+				end
+			end
+			prevTok = word
+			i = e0 + 1
+		else
+			prevTok = c
+			i = i + 1
+		end
+	end
+	if #edits == 0 then return src end
+	table.sort(edits, function(a, b) return a.pos > b.pos end)
+	for _, ed in ipairs(edits) do
+		src = src:sub(1, ed.pos - 1) .. ed.text .. src:sub(ed.pos + (ed.len or 0))
+	end
+	return src
+end
+
+-- ...and short lambdas, `|a, b| -> expr`: `function(a, b) return expr end`. The expression
+-- runs to the first `,` `}` `)` `]` or line end at its own bracket depth.
+local function fixLambda(src)
+	return (src:gsub("|([%w_,%s]*)|%s*%->", function(args)
+		return "\0LAMBDA(" .. args .. ")\0"
+	end):gsub("%zLAMBDA%(([^)]*)%)%z([^\n]*)", function(args, rest)
+		local depth, cut = 0, #rest + 1
+		for k = 1, #rest do
+			local ch = rest:sub(k, k)
+			if ch == "(" or ch == "{" or ch == "[" then depth = depth + 1
+			elseif ch == ")" or ch == "}" or ch == "]" then
+				if depth == 0 then cut = k break end
+				depth = depth - 1
+			elseif ch == "," and depth == 0 then cut = k break end
+		end
+		return "function(" .. args .. ") return " .. rest:sub(1, cut - 1) .. " end" .. rest:sub(cut)
+	end))
+end
+
 local function loadFixed(name)
 	local src = readAll(name)
 	if not src then return nil end
 	src = "\n" .. src:gsub("^#[^\n]*", "")
 	local f = loadstring(src, "@" .. name)
 	if f then return f end
-	return loadstring(fixCompound(src), "@" .. name)
+	f = loadstring(fixCompound(src), "@" .. name)
+	if f then return f end
+	f = loadstring(fixCompound(fixSafeNav(src)), "@" .. name)
+	if f then return f end
+	local f3, err = loadstring(fixLambda(fixContinue(fixCompound(fixSafeNav(src)))), "@" .. name)
+	if not f3 then errprint("pob_mcp: could not load " .. name .. ": " .. tostring(err)) end
+	return f3
 end
 function loadfile(name, ...)
 	local f, err = raw_loadfile(name, ...)
@@ -258,24 +469,62 @@ local function mainSkillName()
 end
 
 -- Passive points at the current level, assuming every quest reward was taken
+-- which game this PoB is for (PoB for PoE2's live target version is 0_x)
+local function gameId()
+	return tostring(liveTargetVersion or ""):match("^0_") and "poe2" or "poe1"
+end
+
+-- Passive points for the character level: one per level after the first plus quest points
+-- (PoE1: 23; PoE2: from PoB's quest table, which also sets the weapon-set points)
 local function pointBudget()
 	local build = B()
 	local extra = build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.ExtraPoints or 0
 	local level = build.characterLevel or 1
-	return math.min(level - 1, 99) + 23 + extra
+	local quest = gameId() == "poe2" and (build.maxWeaponSets or 24) or 23
+	return math.min(level - 1, 99) + quest + extra
+end
+
+-- Points spent on the tree as the game charges them. In PoE2 a passive allocated to a weapon
+-- set uses that set's points, and a passive in both sets is paid once: PoB charges
+-- used - min(set 1, set 2) to the normal pool.
+local function pointsUsed(spec)
+	local used, ascUsed, _, _, w1, w2 = spec:CountAllocNodes()
+	if gameId() == "poe2" then
+		return used - math.min(w1 or 0, w2 or 0), ascUsed, w1 or 0, w2 or 0
+	end
+	return used, ascUsed
+end
+
+-- Uniques by lower-case title: PoB for PoE1 keeps that index, PoB for PoE2 doesn't
+local function uniqueByTitle(title)
+	local db = main.uniqueDB
+	if not db.byTitle then
+		db.byTitle = {}
+		for _, item in pairs(db.list) do
+			if item.title then db.byTitle[item.title:lower()] = db.byTitle[item.title:lower()] or item end
+		end
+	end
+	return db.byTitle[tostring(title or ""):lower()]
 end
 
 local function info()
 	local build = B()
 	local spec = build.spec
-	local used, ascUsed = 0, 0
-	if spec then used, ascUsed = spec:CountAllocNodes() end
+	local used, ascUsed, w1, w2 = 0, 0, nil, nil
+	if spec then used, ascUsed, w1, w2 = pointsUsed(spec) end
+	local weaponSets
+	if w1 then
+		local extraW = build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.PassivePointsToWeaponSetPoints or 0
+		weaponSets = { set1Used = w1, set2Used = w2, perSetAvailable = (build.maxWeaponSets or 24) + extraW }
+	end
 	return {
+		game = gameId(),
+		weaponSetPassives = weaponSets,
 		name = build.buildName,
 		className = spec and spec.curClassName,
 		ascendancy = spec and spec.curAscendClassName,
 		level = build.characterLevel,
-		bandit = build.bandit or (build.configTab and build.configTab.input.bandit),
+		bandit = gameId() == "poe1" and (build.bandit or (build.configTab and build.configTab.input.bandit)) or nil,
 		treeVersion = spec and spec.treeVersion,
 		targetVersion = build.targetVersion,
 		mainSkill = mainSkillName(),
@@ -527,7 +776,7 @@ function API.tree(p)
 			end
 		end
 	end
-	local used, ascUsed = spec:CountAllocNodes()
+	local used, ascUsed = pointsUsed(spec)
 	return {
 		className = spec.curClassName,
 		ascendancy = spec.curAscendClassName,
@@ -619,14 +868,71 @@ end
 -------------------------------------------------------------------------------
 local EDIT = {}
 
+-- "Strength" / "str" / 1 -> 1 (PoE2 attribute node picks)
+local function attributeIndex(v)
+	if v == nil then return nil end
+	local n = tonumber(v)
+	if n and n >= 1 and n <= 3 then return math.floor(n) end
+	local s = tostring(v):lower()
+	if s:match("^str") then return 1 elseif s:match("^dex") then return 2 elseif s:match("^int") then return 3 end
+	error("attribute must be Strength, Dexterity or Intelligence (got " .. tostring(v) .. ")", 0)
+end
+local ATTR_NAMES = { "Strength", "Dexterity", "Intelligence" }
+
+-- PoE2: the attribute that attribute nodes on newly allocated paths take (PoB remembers the
+-- last one chosen, and starts with Strength)
+local function withAttribute(e, notes)
+	local idx = attributeIndex(e.attribute)
+	if not idx then return end
+	if gameId() ~= "poe2" then error("attribute is for Path of Exile 2 attribute nodes", 0) end
+	B().spec.attributeIndex = idx
+	notes[#notes + 1] = "Attribute nodes on the new path take " .. ATTR_NAMES[idx]
+end
+
+function EDIT.set_attribute(e, notes)
+	local spec = B().spec
+	if gameId() ~= "poe2" or not spec.SwitchAttributeNode then error("set_attribute is for Path of Exile 2 attribute nodes", 0) end
+	local idx = attributeIndex(e.attribute)
+	if not idx then error("set_attribute needs attribute (Strength, Dexterity or Intelligence)", 0) end
+	local targets = {}
+	local refs = e.nodes or { e.node }
+	if e.node == "all" or (e.nodes == nil and e.node == nil) then
+		for id, node in pairs(spec.allocNodes) do if node.isAttribute then targets[#targets + 1] = node end end
+	else
+		for _, ref in ipairs(refs) do
+			local n = resolveNode(ref)
+			if not n then error("Passive node not found: " .. tostring(ref)) end
+			if not n.isAttribute then error(n.dn .. " is not an attribute node") end
+			if not n.alloc then error(n.dn .. " (" .. n.id .. ") is not allocated") end
+			targets[#targets + 1] = n
+		end
+	end
+	if e.count then
+		-- only switch this many (the first ones by id that don't already have it)
+		table.sort(targets, function(a, b) return a.id < b.id end)
+		local left, keep = tonumber(e.count), {}
+		for _, n in ipairs(targets) do
+			local o = spec.hashOverrides[n.id]
+			if left > 0 and not (o and o.dn == ATTR_NAMES[idx]) then keep[#keep + 1] = n left = left - 1 end
+		end
+		targets = keep
+	end
+	for _, n in ipairs(targets) do spec:SwitchAttributeNode(n.id, idx) end
+	spec.attributeIndex = idx
+	spec:BuildAllDependsAndPaths()
+	spec:AddUndoState()
+	notes[#notes + 1] = ("%d attribute node%s set to %s"):format(#targets, #targets == 1 and "" or "s", ATTR_NAMES[idx])
+end
+
 function EDIT.allocate_node(e, notes)
+	withAttribute(e, notes)
 	local spec = B().spec
 	local node = resolveNode(e.node)
 	if not node then error("Passive node not found: " .. tostring(e.node)) end
 	if node.alloc then notes[#notes + 1] = node.dn .. " already allocated" return end
 	if not node.path then error("Passive node is not reachable: " .. node.dn) end
 	local cost = #node.path
-	local used, ascUsed = spec:CountAllocNodes()
+	local used, ascUsed = pointsUsed(spec)
 	if node.ascendancyName and node.ascendancyName == spec.curAscendClassName then
 		if ascUsed + cost > 8 then
 			error(("%s costs %d ascendancy point%s (incl. path) but only %d of 8 are left. Deallocate another ascendancy notable first.")
@@ -698,22 +1004,48 @@ local function normalizeGemName(name)
 	return name
 end
 
-local function finishGroup(group)
+-- `touched`: the gems this edit added or changed. Only their errors stop the edit; a gem
+-- already in the group may carry PoB's own complaint (e.g. PoE2's main- and off-hand
+-- "Spear Stab" share a name) and that is not this edit's fault.
+-- PoE2 has gems that share a name (main- and off-hand "Spear Stab"), which PoB's name lookup
+-- rejects as ambiguous: pin such a gem to the main-hand one by id
+local function pinGemId(g)
+	if g.gemData or g.gemId or type(g.nameSpec) ~= "string" then return end
+	local want, found = g.nameSpec:lower(), {}
+	for id, gem in pairs(B().data.gems) do
+		if gem.name:lower() == want then found[#found + 1] = { id = id, gem = gem } end
+	end
+	if #found < 2 then return end
+	table.sort(found, function(a, b)
+		local ao, bo = a.id:find("OffHand") ~= nil, b.id:find("OffHand") ~= nil
+		if ao ~= bo then return bo end
+		return a.id < b.id
+	end)
+	g.gemId, g.skillId = found[1].id, found[1].gem.grantedEffectId
+end
+
+local function finishGroup(group, touched)
 	local skillsTab = B().skillsTab
+	for _, g in ipairs(group.gemList) do
+		if touched == nil or touched[g] then pinGemId(g) end
+	end
 	skillsTab:ProcessSocketGroup(group)
 	skillsTab:AddUndoState()
 	for _, g in ipairs(group.gemList) do
-		if g.errMsg then error(("Gem '%s': %s"):format(tostring(g.nameSpec), cleanText(g.errMsg))) end
+		if g.errMsg and (touched == nil or touched[g]) then
+			error(("Gem '%s': %s"):format(tostring(g.nameSpec), cleanText(g.errMsg)))
+		end
 	end
 end
 
 function EDIT.add_gem(e, notes)
 	local group = getGroup(e.group)
-	table.insert(group.gemList, {
+	local gem = {
 		nameSpec = normalizeGemName(e.gem), level = e.level or 20, quality = e.quality or 0,
 		qualityId = "Default", enabled = true, enableGlobal1 = true, enableGlobal2 = true, count = 1,
-	})
-	finishGroup(group)
+	}
+	table.insert(group.gemList, gem)
+	finishGroup(group, { [gem] = true })
 	notes[#notes + 1] = ("Added %s to group %s"):format(e.gem, tostring(e.group))
 end
 
@@ -729,7 +1061,7 @@ function EDIT.remove_gem(e, notes)
 	if not idx or not group.gemList[idx] then error("Gem not found in group " .. tostring(e.group)) end
 	local removed = group.gemList[idx]
 	table.remove(group.gemList, idx)
-	finishGroup(group)
+	finishGroup(group, {})
 	notes[#notes + 1] = ("Removed %s from group %s"):format(removed.nameSpec or "gem", tostring(e.group))
 end
 
@@ -749,7 +1081,7 @@ function EDIT.replace_gem(e, notes)
 	target.skillId = nil
 	if e.level then target.level = e.level end
 	if e.quality then target.quality = e.quality end
-	finishGroup(group)
+	finishGroup(group, { [target] = true })
 	notes[#notes + 1] = ("Replaced %s with %s in group %s"):format(tostring(old), e.new_gem, tostring(e.group))
 end
 
@@ -760,7 +1092,7 @@ function EDIT.set_gem(e, notes)
 	if e.level ~= nil then g.level = e.level end
 	if e.quality ~= nil then g.quality = e.quality end
 	if e.enabled ~= nil then g.enabled = e.enabled end
-	finishGroup(group)
+	finishGroup(group, { [g] = true })
 	notes[#notes + 1] = ("Updated gem %s in group %s"):format(g.nameSpec or "?", tostring(e.group))
 end
 
@@ -1176,7 +1508,7 @@ function API.warnings()
 			end
 		end
 	end
-	local used, ascUsed = build.spec:CountAllocNodes()
+	local used, ascUsed = pointsUsed(build.spec)
 	if used > pointBudget() then
 		add("points", ("%d passive points allocated but only %d available at level %d"):format(used, pointBudget(), build.characterLevel))
 	end
@@ -1879,7 +2211,7 @@ end
 local function makeTimeless(name, conqueror, seed)
 	local e = { name = name, conqueror = conqueror, seed = seed }
 	local want = tostring(e.name or ""):lower()
-	local src = main.uniqueDB.byTitle[want]
+	local src = uniqueByTitle(want)
 	if not src or src.baseName ~= "Timeless Jewel" then
 		error("Not a timeless jewel: " .. tostring(e.name) .. " (Lethal Pride, Brutal Restraint, Glorious Vanity, Elegant Hubris, Militant Faith, Heroic Tragedy)", 0)
 	end
@@ -1930,7 +2262,7 @@ end
 
 function EDIT.equip_unique(e, notes)
 	local want = tostring(e.name):lower()
-	local src = main.uniqueDB.byTitle[want]
+	local src = uniqueByTitle(want)
 	if not src then
 		for _, item in pairs(main.uniqueDB.list) do
 			if item.title:lower() == want or item.name:lower():find(want, 1, true) == 1 then src = item break end
@@ -2712,7 +3044,7 @@ function autoAllocate(p)
 	local itemsTab = build.itemsTab
 	local weights = p.weights
 	if not weights or next(weights) == nil then weights = { [defaultMetric()] = 1, TotalEHP = 0.5 } end
-	local budget = p.points or (pointBudget() - spec:CountAllocNodes())
+	local budget = p.points or (pointBudget() - pointsUsed(spec))
 	local maxCost = p.max_path_cost or 6
 	local shortlist = p.shortlist or 12
 	local deadline = os.clock() + (p.max_seconds or 40)
@@ -3677,6 +4009,7 @@ function API.find_routes(p)
 end
 
 function EDIT.allocate_path(e, notes)
+	withAttribute(e, notes)
 	local spec = B().spec
 	local want = {}
 	for _, ref in ipairs(e.nodes or {}) do
@@ -4223,7 +4556,7 @@ function API.tree_specs()
 	local treeTab = B().treeTab
 	local res = {}
 	for i, spec in ipairs(treeTab.specList) do
-		local used, asc = spec:CountAllocNodes()
+		local used, asc = pointsUsed(spec)
 		res[#res + 1] = { index = i, title = spec.title or ("Tree " .. i), active = i == treeTab.activeSpec,
 			pointsUsed = used, ascendancyPointsUsed = asc, className = spec.curClassName,
 			ascendancy = spec.curAscendClassName }
@@ -4466,6 +4799,28 @@ function API.import_character(p)
 		charData.equipment = charData.equipment or charData.items
 		build.importTab:ImportItemsAndSkills(charData, true, true, false)
 	end
+	-- the importer leaves the main skill on the first group; pick the biggest linked group
+	-- with an active gem (body armour and main weapon first), or the one holding p.main_skill
+	local groups = build.skillsTab.socketGroupList
+	local best, bestKey
+	local want = p.main_skill and tostring(p.main_skill):lower()
+	for i, group in ipairs(groups) do
+		local active, n, hit = false, 0, false
+		for _, gem in ipairs(group.gemList or {}) do
+			n = n + 1
+			local ge = gem.gemData and gem.gemData.grantedEffect
+			if ge and not ge.support then
+				active = true
+				if want and (gem.nameSpec or ""):lower() == want then hit = true end
+			end
+		end
+		if active and group.enabled ~= false then
+			local main = (group.slot == "Body Armour" or group.slot == "Weapon 1") and 1 or 0
+			local key = (hit and 1000 or 0) + n * 2 + main
+			if not bestKey or key > bestKey then best, bestKey = i, key end
+		end
+	end
+	if best then build.mainSocketGroup = best end
 	rebuild()
 	return info()
 end
@@ -4505,6 +4860,11 @@ function API.item_sets()
 	return { itemSets = res }
 end
 
+local function isIn(list, v)
+	for _, x in ipairs(list) do if x == v then return true end end
+	return false
+end
+
 function EDIT.add_item_set(e, notes)
 	local itemsTab = B().itemsTab
 	local set = itemsTab:NewItemSet()
@@ -4514,7 +4874,7 @@ function EDIT.add_item_set(e, notes)
 			if not slot.nodeId then set[slotName] = { selItemId = slot.selItemId, active = slot.active } end
 		end
 	end
-	table.insert(itemsTab.itemSetOrderList, set.id)
+	if not isIn(itemsTab.itemSetOrderList, set.id) then table.insert(itemsTab.itemSetOrderList, set.id) end   -- newer PoB adds it itself
 	itemsTab:SetActiveItemSet(set.id)
 	itemsTab:AddUndoState()
 	notes[#notes + 1] = ("Added item set %d (%s)%s and made it active"):format(#itemsTab.itemSetOrderList, set.title,
@@ -4574,7 +4934,7 @@ function EDIT.add_config_set(e, notes)
 		if v == json.null then v = nil end
 		set.input[k] = v
 	end
-	table.insert(configTab.configSetOrderList, set.id)
+	if not isIn(configTab.configSetOrderList, set.id) then table.insert(configTab.configSetOrderList, set.id) end   -- newer PoB adds it itself
 	configTab:SetActiveConfigSet(set.id)
 	configTab:AddUndoState()
 	notes[#notes + 1] = ("Added config set %d (%s) and made it active"):format(#configTab.configSetOrderList, set.title)
@@ -4778,6 +5138,7 @@ local function clusterSubgraphNodes(socket)
 end
 
 function EDIT.create_cluster_jewel(e, notes)
+	if gameId() ~= "poe1" then error("Cluster jewels don't exist in Path of Exile 2", 0) end
 	local build = B()
 	local spec = build.spec
 	local socket = resolveNode(tostring(e.socket or ""):gsub("^Jewel ", ""))
@@ -5313,6 +5674,19 @@ function API.compare_trees(p)
 	return res
 end
 
+-- Names and types of tree nodes by id (p.ids), e.g. to read a downloaded character's passives
+function API.node_names(p)
+	local nodes = B().spec.tree.nodes
+	local res = {}
+	for _, id in ipairs(p.ids or {}) do
+		local node = nodes[tonumber(id)]
+		if node then
+			res[tostring(id)] = { name = node.dn, type = node.type, ascendancy = node.ascendancyName or nil }
+		end
+	end
+	return res
+end
+
 function API.keystones()
 	local spec = B().spec
 	local res = {}
@@ -5414,7 +5788,7 @@ function API.tree_model(p)
 		local base2 = {}
 		for i, s in ipairs(stats) do base2[s] = baseVals[i] end
 		return { stats = stats, dropped = #dropped > 0 and dropped or nil, base = base2, nodes = {},
-			used = spec:CountAllocNodes(), budget = pointBudget(), excludedPoints = 0, calcs = 0,
+			used = (pointsUsed(spec)), budget = pointBudget(), excludedPoints = 0, calcs = 0,
 			required = { Str = num(base.ReqStr), Dex = num(base.ReqDex), Int = num(base.ReqInt) },
 			reserved = { Mana = num(base.ManaReserved), Life = num(base.LifeReserved) } }
 	end
@@ -5492,9 +5866,44 @@ function API.tree_model(p)
 			excludedPoints = excludedPoints + 1
 		end
 	end
+	-- PoE2: weapon-set passives stay as they are (fixed below); a passive in both sets is paid
+	-- once, so min(set 1, set 2) of them don't cost normal points
+	if gameId() == "poe2" then
+		local _, _, _, _, w1, w2 = spec:CountAllocNodes()
+		excludedPoints = excludedPoints - math.min(w1 or 0, w2 or 0)
+	end
 	local function calc(override)
 		calcs = calcs + 1
 		return calcWithRemoval(calcFunc, override, useFull)
+	end
+	-- PoE2 attribute nodes: travel nodes where you pick +5 Strength, Dexterity or Intelligence.
+	-- The options are the same on every one, so each is measured once; the optimiser chooses
+	-- how many of the allocated ones take each (p.attribute_of = { [id] = 1|2|3 } fixes some).
+	local ATTR = { Strength = 1, Dexterity = 2, Intelligence = 3 }
+	local attrOf = {}
+	for id, i in pairs(p.attribute_of or {}) do attrOf[tonumber(id)] = tonumber(i) end
+	local attrDeltas, attrCurrent, attrNames
+	for _, id in ipairs(modelIds) do
+		local node = model[id]
+		if node.isAttribute then
+			local tnode = spec.tree.nodes[id]
+			if tnode and tnode.options and #tnode.options >= 3 then
+				attrDeltas, attrCurrent, attrNames = {}, { 0, 0, 0 }, {}
+				for i = 1, 3 do
+					local opt = tnode.options[i]
+					local fk = { id = 980000 + i, type = "Normal", sd = {}, dn = opt.name, name = opt.name, linked = {}, power = {} }
+					for j, line in ipairs(opt.stats or opt.sd or {}) do fk.sd[j] = line end
+					spec.tree:ProcessStats(fk)
+					local d = delta(calc({ addNodes = { [fk] = true } }), 1)
+					if not d then
+						d = {}
+						for k = 1, #stats do d[k] = 0 end
+					end
+					attrDeltas[i], attrNames[i] = d, opt.name
+				end
+			end
+			break
+		end
 	end
 	for _, id in ipairs(modelIds) do
 		local node = model[id]
@@ -5502,11 +5911,13 @@ function API.tree_model(p)
 		for _, o in ipairs(node.linked) do if model[o.id] then links[#links + 1] = o.id end end
 		local fixed = node.type == "ClassStart"
 			or (node.alloc and (node.type == "Keystone" or node.type == "Socket" or route[id] or keep[id]))
+			or (node.alloc and node.allocMode and node.allocMode ~= 0)
 		local row = {
 			id = id, type = node.type, name = node.dn, alloc = node.alloc or false,
 			fixed = fixed or false, require = req[id] and true or nil,
 			avoid = avoid[id] and true or nil, links = links,
 			leap = (node.intuitiveLeapLikesAffecting and #node.intuitiveLeapLikesAffecting > 0) or nil,
+			weaponSet = (node.allocMode and node.allocMode ~= 0) and node.allocMode or nil,
 		}
 		-- a main-tree node next to an allocated ascendancy node (Ascendant's "Path of the ...")
 		-- is a starting point: PoB paths through the ascendancy to the class start
@@ -5515,7 +5926,19 @@ function API.tree_model(p)
 				if o.alloc and o.ascendancyName then row.entry = true break end
 			end
 		end
-		if node.type == "Socket" and not node.alloc then
+		if node.isAttribute and attrDeltas then
+			local cur = 0
+			if node.alloc then
+				local o = spec.hashOverrides[id]
+				cur = (o and ATTR[o.dn]) or 0
+			end
+			if attrOf[id] then
+				row.d = attrDeltas[attrOf[id]]  -- this node's pick is given: a normal node
+			else
+				row.attr = cur  -- the optimiser picks (0: allocated without a pick)
+				if node.alloc and cur > 0 then attrCurrent[cur] = attrCurrent[cur] + 1 end
+			end
+		elseif node.type == "Socket" and not node.alloc then
 			-- an empty socket is worth nothing, but one whose jewel is still in its slot (after
 			-- a tree reset, or in a leveling tree) gives that jewel back
 			local slot = build.itemsTab.slots["Jewel " .. id]
@@ -5595,11 +6018,12 @@ function API.tree_model(p)
 		end
 		rows[#rows + 1] = row
 	end
-	local used = spec:CountAllocNodes()
+	local used = pointsUsed(spec)
 	local base2 = {}
 	for i, s in ipairs(stats) do base2[s] = baseVals[i] end
 	return {
 		stats = stats, dropped = #dropped > 0 and dropped or nil, base = base2, nodes = rows, root = startId,
+		attributes = attrDeltas and { names = attrNames, d = attrDeltas, current = attrCurrent } or nil,
 		used = used, budget = pointBudget(), excludedPoints = excludedPoints, calcs = calcs,
 		required = { Str = num(base.ReqStr), Dex = num(base.ReqDex), Int = num(base.ReqInt) },
 		reserved = { Mana = num(base.ManaReserved), Life = num(base.LifeReserved) },
@@ -6065,6 +6489,45 @@ function API.timeless_trial(p)
 		otherHistoric = #others > 0 and others[1].item.name or nil, seed = tonumber(p.seed), socket = socketId }
 end
 
+-- PoE2 attribute nodes: give the allocated ones their picks. `counts` = { str, dex, int }
+-- (how many take each; nodes keep their current pick where the counts allow), `explicit` =
+-- { [id] = 1|2|3 }. Without either, a node with no pick gets PoB's default (the last chosen
+-- attribute, else Strength), as when allocating in PoB.
+function assignAttributes(spec, counts, explicit)
+	if not spec.SwitchAttributeNode then return end
+	local ATTR = { Strength = 1, Dexterity = 2, Intelligence = 3 }
+	local want = counts and { tonumber(counts[1]) or 0, tonumber(counts[2]) or 0, tonumber(counts[3]) or 0 }
+	local ids = {}
+	for id, node in pairs(spec.allocNodes) do
+		if node.isAttribute then ids[#ids + 1] = id end
+	end
+	table.sort(ids)
+	local fixedPick = {}
+	for id, i in pairs(explicit or {}) do fixedPick[tonumber(id)] = tonumber(i) end
+	local pending, changed = {}, false
+	for _, id in ipairs(ids) do
+		local o = spec.hashOverrides[id]
+		local cur = o and ATTR[o.dn]
+		if fixedPick[id] then
+			if cur ~= fixedPick[id] then spec:SwitchAttributeNode(id, fixedPick[id]) changed = true end
+		elseif want then
+			if cur and want[cur] > 0 then want[cur] = want[cur] - 1 else pending[#pending + 1] = id end
+		elseif not cur then
+			spec:SwitchAttributeNode(id, spec.attributeIndex or 1)
+			changed = true
+		end
+	end
+	for _, id in ipairs(pending) do
+		local pick
+		for i = 1, 3 do if want[i] > 0 then pick = i break end end
+		pick = pick or spec.attributeIndex or 1
+		if want[pick] > 0 then want[pick] = want[pick] - 1 end
+		spec:SwitchAttributeNode(id, pick)
+		changed = true
+	end
+	if changed then spec:BuildAllDependsAndPaths() end
+end
+
 -- Set the whole tree at once: p.nodes = node ids (the model's nodes to allocate),
 -- p.masteries = { [id] = effect }. Nodes the model doesn't cover (ascendancy, cluster jewel
 -- subgraphs) stay as they are.
@@ -6107,12 +6570,22 @@ function API.set_tree(p)
 	end
 	state.hashList = keepList
 	state.masteryEffects = keepMast
+	-- PoE2: attribute picks of nodes that are no longer allocated go
+	if state.hashOverrides then
+		local still = {}
+		for _, id in ipairs(keepList) do still[id] = true end
+		for id, o in pairs(state.hashOverrides) do
+			local node = spec.nodes[id]
+			if node and node.isAttribute and not still[id] then state.hashOverrides[id] = nil end
+		end
+	end
 	-- PoB's CreateUndoState reads a field that doesn't exist for the secondary ascendancy
 	state.secondaryAscendClassId = state.secondaryAscendClassId or spec.curSecondaryAscendClassId
 	local mainAtStart = build.skillsTab.socketGroupList[build.mainSocketGroup]
 	spec:RestoreUndoState(state)
 	spec:BuildClusterJewelGraphs()
 	for _, node in pairs(spec.allocNodes) do keepRunegraft(node) end
+	assignAttributes(spec, p.attributes, p.attribute_of)
 	build.itemsTab:PopulateSlots()
 	build.buildFlag = true
 	rebuild()
@@ -6130,7 +6603,7 @@ function API.set_tree(p)
 	local out = output()
 	local vals = {}
 	for _, s in ipairs(p.stats or {}) do vals[s] = num(readStat(out, s)) end
-	return { used = spec:CountAllocNodes(), stats = vals, missing = missing,
+	return { used = (pointsUsed(spec)), stats = vals, missing = missing,
 		disconnected = #disconnected > 0 and disconnected or nil }
 end
 

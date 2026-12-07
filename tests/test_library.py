@@ -93,3 +93,38 @@ def test_timeless_trade_links():
     assert one["type"] == "count" and one["filters"] == [{"id": ids[0], "value": {"min": 79620, "max": 79620}}]
     anyc = decode(r["tradeAnyConqueror"])["query"]["stats"][0]
     assert {f["id"] for f in anyc["filters"]} == set(ids)
+
+
+def test_gear_summary_reads_main_skill_and_anoint():
+    from pob_mcp import online
+    gem = lambda name, sock, support=False: {"frameType": 4, "typeLine": name, "socket": sock, "support": support}
+    items = {"character": {"class": "Deadeye", "level": 98}, "items": [
+        {"inventoryId": "BodyArmour", "frameType": 3, "name": "Kaom's Heart",
+         "sockets": [{"group": 0}] * 4 + [{"group": 1}] * 2,
+         "socketedItems": [gem("Tornado Shot", 0), gem("Mirage Archer", 1, True), gem("Greater Multiple Projectiles", 2, True),
+                           gem("Inspiration", 3, True), gem("Herald of Ice", 4), gem("Enlighten", 5, True)]},
+        {"inventoryId": "Amulet", "frameType": 2, "name": "Rune Choker",
+         "enchantMods": ["Allocates [evasion_notable1|Freedom of Movement]"]},
+        {"inventoryId": "MainInventory", "frameType": 3, "name": "Headhunter"},
+    ]}
+    s = online.gear_summary(items)
+    assert s["mainSkill"] == "Tornado Shot"
+    assert s["activeGems"] == ["Tornado Shot", "Herald of Ice"]
+    assert s["uniques"] == ["Kaom's Heart"]   # the inventory doesn't count
+    assert s["anoint"] == "Freedom of Movement"
+    assert online._skill_matches({"mainSkill": "Tornado Shot of Spraying"}, "tornado shot")
+
+
+def test_rate_limiter_waits_then_refuses(monkeypatch):
+    from pob_mcp import online
+    now = [1000.0]
+    monkeypatch.setattr(online.time, "time", lambda: now[0])
+    monkeypatch.setattr(online.time, "sleep", lambda secs: now.__setitem__(0, now[0] + secs))
+    monkeypatch.setitem(online._LIMITS, "test", [(2, 10), (3, 1000)])
+    monkeypatch.setitem(online._calls, "test", [])
+    online._wait_turn("test")
+    online._wait_turn("test")
+    online._wait_turn("test")          # waits out the 10 s window
+    assert now[0] >= 1010
+    with pytest.raises(Exception, match="try again"):
+        online._wait_turn("test")      # the 1000 s window is too long to wait for

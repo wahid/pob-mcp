@@ -79,20 +79,13 @@ def test_price_check_online():
 
 
 @pytest.mark.online
-def test_popular_builds_online():
+def test_ladder_online():
     from pob_mcp import online
-    res = online.build_stats(skill="Lightning Arrow", top=5)
-    assert res["characters"] > 0 and res["mainSkills"][0]["name"] == "Lightning Arrow"
-    assert all(not u["name"].startswith(("Rare ", "Magic ")) for u in res["uniques"])
+    lad = online.ladder_characters(ascendancy="Deadeye", scan=400)
+    assert lad["ladderSize"] > 0
+    assert all(c["class"] == "Deadeye" for c in lad["characters"])
     with pytest.raises(Exception, match="Did you mean"):
-        online.build_stats(skill="Lightning Arow")
-
-
-@pytest.mark.online
-def test_ladder_character_online():
-    from pob_mcp import online
-    lad = online.ladder_characters(skill="Lightning Arrow")
-    assert lad["characters"] and {"character", "account", "rank"} <= set(lad["characters"][0])
-    first = lad["characters"][0]
-    data = online.ladder_character(first["account"], first["character"])
-    assert data["pathOfBuildingExport"]
+        online.ladder_characters(ascendancy="Deadeyee", classes=["Deadeye", "Ranger"])
+    res = online.ladder_sample(sample=2)
+    assert res["picked"] and res["picked"][0]["summary"]["mainSkill"]
+    assert online.character_json(res["picked"][0])["equipment"]

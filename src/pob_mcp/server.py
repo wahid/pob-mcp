@@ -22,7 +22,7 @@ except ImportError:  # MCP Python SDK 1.x
 from pydantic import BaseModel, Field
 
 from . import library, online
-from .engine import PobEngine, PobError, encode_build_code, resolve_build_input
+from .engine import GAME_NAMES, GAMES, PobEngine, PobError, encode_build_code, resolve_build_input, xml_game
 
 log = logging.getLogger("pob_mcp")
 ORIG_CWD = Path.cwd()  # the engine chdirs into PoB's src folder
@@ -119,10 +119,41 @@ async def _run_with_progress(ctx, work):
     return box["result"]
 
 
+engines: dict[str, PobEngine] = {}   # one per game set up: "poe1", "poe2"
+
+
 def _engine() -> PobEngine:
     if engine is None:
         raise PobError("Engine not initialised")
     return engine
+
+
+def _use_game(game: str) -> PobEngine:
+    """Make `game`'s engine the one every tool works on (the build you loaded or started)."""
+    global engine, _pool
+    if engine is not None and engine.game == game:
+        return engine
+    e = engines.get(game)
+    if e is None:
+        try:
+            e = PobEngine(None, game)
+            e.game  # finds the checkout or raises with setup instructions
+        except PobError as exc:
+            raise PobError(f"{GAME_NAMES[game]} isn't set up: {exc}") from exc
+        engines[game] = e
+    if engine is not None and engine is not e:
+        _history.clear()
+        _source.clear()
+        _pool = None
+    engine = e
+    return e
+
+
+def _only_poe1(feature: str, why: str = "") -> None:
+    """Refuse clearly when the current build is for a game that doesn't have `feature`."""
+    if engine is not None and engine.game != "poe1":
+        raise PobError(f"{feature} {why or 'is only available for Path of Exile 1 builds'}. "
+                       f"The current build is for {GAME_NAMES[engine.game]}.")
 
 
 def _call(method: str, params: dict | None = None, need_build: bool = True) -> Any:
@@ -140,7 +171,7 @@ EditOp = Literal[
     # character
     "set_class", "set_ascendancy", "set_level",
     # passive tree
-    "allocate_node", "allocate_path", "deallocate_node", "set_mastery",
+    "allocate_node", "allocate_path", "deallocate_node", "set_mastery", "set_attribute",
     "add_tree_spec", "switch_tree_spec", "rename_tree_spec", "delete_tree_spec",
     "create_cluster_jewel", "anoint",
     "add_item_set", "switch_item_set", "rename_item_set", "delete_item_set",
@@ -169,6 +200,8 @@ class Edit(BaseModel):
         "find_routes) are allocated exactly as given, no automatic pathing; every node must connect "
         "to the tree or to another listed node. set_mastery: node (mastery name, e.g. 'Life Mastery') + "
         "effect (text fragment or effectId from list_mastery_effects). "
+        "set_attribute (PoE2): node, nodes or node='all' (allocated attribute nodes) + attribute "
+        "(Strength/Dexterity/Intelligence), + optional count to switch only that many. "
         "SKILLS  create_socket_group: gems (list, active skill first) + optional slot, label, set_main, "
         "include_in_full_dps, level, quality. delete_socket_group: group. "
         "add_gem: group + gem (+level, quality). remove_gem: group + gem or gem_index. "
@@ -209,6 +242,10 @@ class Edit(BaseModel):
     class_name: Optional[str] = Field(None, description="Class, e.g. 'Ranger' (see list_classes)")
     ascendancy: Optional[str] = Field(None, description="Ascendancy, e.g. 'Deadeye' (see list_classes)")
     effect: Optional[str] = Field(None, description="Mastery effect text fragment or effectId")
+    attribute: Optional[Literal["Strength", "Dexterity", "Intelligence"]] = Field(None, description=(
+        "PoE2 attribute nodes. allocate_node/allocate_path: the pick for attribute nodes on the new path "
+        "(default: the last one chosen, else Strength). set_attribute: the pick to give."))
+    count: Optional[int] = Field(None, description="set_attribute: switch only this many nodes")
     slot: Optional[str] = Field(None, description="Item slot, e.g. 'Ring 1', 'Body Armour', 'Jewel 26725' (see list_item_slots)")
     item_text: Optional[str] = Field(None, description="Item text as copied from the game (Ctrl+C) or PoB")
     name: Optional[str] = Field(None, description="equip_unique: unique name. create_rare: item name")
@@ -274,7 +311,8 @@ def load_build(source: str, name: str | None = None) -> dict:
     raw PoB XML, or a path to a .xml file (e.g. one from PoB's Builds folder).
     Returns class, ascendancy, level, main skill and points used.
     """
-    res = _engine().load_build(source, name)
+    xml = resolve_build_input(source)
+    res = _use_game(xml_game(xml)).load_build(xml, name)
     _history.clear()
     _source.clear()
     p = Path(os.path.expanduser(source.strip())) if len(source) < 1024 and not source.strip().startswith("<") else None
@@ -287,9 +325,12 @@ def load_build(source: str, name: str | None = None) -> dict:
 
 @mcp.tool()
 def new_build(ascendancy: str | None = None, class_name: str | None = None,
-              level: int | None = None) -> dict:
+              level: int | None = None, game: Literal["poe1", "poe2"] | None = None) -> dict:
     """Start an empty build, optionally with an ascendancy (which also sets the class),
     a class, and a character level. Returns the point budget for that level.
+
+    `game` picks Path of Exile ("poe1") or Path of Exile 2 ("poe2"); without it the game of the
+    current build is kept. Loading a build switches to its game automatically.
 
     Without `level`, PoB's auto-level mode is on: the level is estimated from the points
     allocated, so stats change with level as you add passives. Pass a level (e.g. 90) to
@@ -301,7 +342,7 @@ def new_build(ascendancy: str | None = None, class_name: str | None = None,
     passives/keystones -> auto_allocate_passives -> set_mastery -> get_warnings -> fix resists
     and attributes -> export_build.
     """
-    e = _engine()
+    e = _use_game(game) if game else _engine()
     res = e.call("new_build")
     e.loaded = True
     _history.clear()
@@ -886,81 +927,168 @@ def trade_search(slot: str, weights: dict[str, float] | None = None, base: str |
     w = _call("trade_weights", {"slot": slot, "weights": weights, "base": base, "max_stats": max_stats})
     if not w["stats"]:
         raise PobError("No mod on this base improves the chosen stats")
-    lg = league or online.current_league()
+    game = _engine().game
+    lg = league or online.current_league(game)
     min_sum = w.get("currentWeightedSum") if better_than_current else None
     query = online.build_trade_query(w, min_sum=min_sum or None, online=online_only)
     return {"league": lg, "slot": slot, "category": w["category"], "currentItem": w.get("currentItem"),
             "minimumWeightedSum": min_sum or None, "statWeights": w["stats"],
-            **online.trade_url(lg, query), "query": query}
+            **online.trade_url(lg, query, game=game), "query": query}
+
+
+def _poe1_engine() -> PobEngine:
+    """The PoE1 engine for lookups, without making it the active one (keeps the current build)."""
+    if engine is not None and engine.game == "poe1":
+        return engine
+    e = engines.get("poe1")
+    if e is None:
+        try:
+            e = PobEngine(None, "poe1")
+            e.game
+        except PobError as exc:
+            raise PobError(f"Path of Exile 1 isn't set up: {exc}") from exc
+        engines["poe1"] = e
+    return e
+
+
+def _class_names(e: PobEngine) -> list[str]:
+    names = []
+    for c in e.call("list_classes")["classes"]:
+        names += [c["name"], *c["ascendancies"]]
+    return names
 
 
 @mcp.tool()
-def popular_builds(ascendancy: str | None = None, skill: str | None = None, league: str | None = None,
-                   top: int = 10) -> dict:
-    """What ladder players actually run, from poe.ninja's build data (current league by
-    default): how many characters match, and the share using each ascendancy, main skill,
-    keystone/key notable, unique, anoint, mastery, bloodline and pantheon. Filter by
-    `ascendancy` (e.g. "Deadeye") and/or main `skill` (e.g. "Lightning Arrow").
+async def popular_builds(ascendancy: str | None = None, skill: str | None = None, league: str | None = None,
+                         top: int = 10, sample: int = 10, ctx: Context | None = None) -> dict:
+    """What ladder players actually run (Path of Exile 1). Reads the official pathofexile.com
+    ladder (top characters by experience, current league by default), filters it by
+    `ascendancy` (e.g. "Deadeye") and/or main `skill` (e.g. "Lightning Arrow"), and downloads
+    up to `sample` public characters (max 25) to count the share using each ascendancy, main
+    skill, other skill gem, keystone, unique and anoint.
 
-    Use it to sanity-check a design against what works this league (which uniques and
-    keystones a skill's players rely on), not as a template to copy. The ladder is biased
-    toward strong, popular and expensive builds. poe.ninja's API is undocumented, so this can
-    break if the site changes."""
-    return online.build_stats(league=league, ascendancy=ascendancy, skill=skill, top=max(1, min(top, 50)))
+    pathofexile.com allows about 15 character requests a minute per IP and two per character
+    are needed, so 10 characters take about a minute and filtering by skill takes longer (the
+    main skill is only known after downloading). Use it to sanity-check a design against what
+    works this league, not as a template; the ladder leans toward strong, popular and
+    expensive builds."""
+    sample = max(1, min(int(sample), 25))
+    top = max(1, min(int(top), 50))
+
+    def work(progress, cancel):
+        e = _poe1_engine()
+
+        def step(done, total, message):
+            if cancel.is_set():
+                raise PobError("Cancelled")
+            progress(done, total, message)
+
+        res = online.ladder_sample(league, ascendancy, skill, sample=sample, classes=_class_names(e),
+                                   progress=step)
+        picked = res.pop("picked")
+        out = {**res, "characters": len(picked),
+               "source": "pathofexile.com ladder and public character profiles"}
+        if not picked:
+            out["note"] = ("No public ladder character matches these filters" +
+                           (f" among the {res['checked']} checked" if skill else "") + ".")
+            return out
+        ids = sorted({h for p in picked for h in ((p["passives"] or {}).get("hashes") or [])})
+        names = e.call("node_names", {"ids": ids}) if ids else {}
+
+        def keystones(p):
+            return [names[str(h)]["name"] for h in ((p["passives"] or {}).get("hashes") or [])
+                    if names.get(str(h), {}).get("type") == "Keystone"]
+
+        n = len(picked)
+        out["ascendancies"] = online.share_table([[p["summary"]["class"]] for p in picked], n, top)
+        out["mainSkills"] = online.share_table([[p["summary"]["mainSkill"]] for p in picked], n, top)
+        out["skillGems"] = online.share_table([p["summary"]["activeGems"] for p in picked], n, top)
+        out["keystones"] = online.share_table([keystones(p) for p in picked], n, top)
+        out["uniques"] = online.share_table([p["summary"]["uniques"] for p in picked], n, top)
+        out["anoints"] = online.share_table([[p["summary"]["anoint"]] for p in picked], n, top)
+        out["sampled"] = [{**p["row"], "mainSkill": p["summary"]["mainSkill"]} for p in picked]
+        return out
+
+    return await _run_with_progress(ctx, work)
 
 
 @mcp.tool()
-def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
-                      account: str | None = None, character: str | None = None,
-                      pick: str = "random", league: str | None = None) -> dict:
-    """Load a real ladder character from poe.ninja into Path of Building (current league by
-    default). Give `account` and `character` for a specific one, or filter the ladder by
-    `ascendancy` and/or main `skill` and choose with `pick`: "random" (default), "top", or a
-    rank number ("7"). "random" skips characters that look ungeared (poe.ninja EHP under 10k
-    or DPS under 100k), which are common on the experience ladder; pick="any" doesn't.
-    Returns the build summary, the ladder row (poe.ninja's DPS/EHP figures) and the other
-    candidates. Uses poe.ninja's undocumented API."""
+async def load_ladder_build(ascendancy: str | None = None, skill: str | None = None,
+                            account: str | None = None, character: str | None = None,
+                            pick: str = "random", league: str | None = None,
+                            ctx: Context | None = None) -> dict:
+    """Load a real ladder character into Path of Building (Path of Exile 1, current league by
+    default). Give `account` (with its #1234 suffix) and `character` for a specific one, or
+    filter the official pathofexile.com ladder by `ascendancy` and/or main `skill` and choose
+    with `pick`: "random" (default, among the top 200 matches), "top", or a rank among the
+    matches ("7"). Only public profiles can be read. Returns the build summary, the ladder row
+    and other candidates. With a `skill` filter, characters are downloaded one by one until
+    one's main skill matches, which takes a few seconds each."""
     import random as _random
-    candidates = None
-    if not (account and character):
-        lad = online.ladder_characters(league=league, ascendancy=ascendancy, skill=skill)
-        candidates = lad["characters"]
-        if not candidates:
-            raise PobError("No ladder characters match these filters")
-        if pick == "top":
-            row = candidates[0]
-        elif str(pick).isdigit():
-            idx = int(pick) - 1
-            if not 0 <= idx < len(candidates):
-                raise PobError(f"Rank {pick} is out of range (1-{len(candidates)})")
-            row = candidates[idx]
+
+    def work(progress, cancel):
+        e = _poe1_engine()
+        candidates, row = None, None
+        if account and character:
+            data = online.fetch_character(account, character)
+            row = {"account": account, "character": character}
         else:
-            pool = candidates
-            if pick != "any":
-                geared = [c for c in candidates
-                          if c.get("ehpValue", 0) >= 10_000 and c.get("dpsValue", 0) >= 100_000]
-                pool = geared or candidates
-            row = _random.choice(pool)
-        account, character = row["account"], row["character"]
-    else:
-        row = {"account": account, "character": character}
-    data = online.ladder_character(account, character, league=league)
-    res = _engine().load_build(data["pathOfBuildingExport"], f"{character} (poe.ninja)")
-    _history.clear()
-    _source.clear()
-    out = {"loaded": res, "ladder": {**row, "league": data.get("league"), "level": data.get("level"),
-                                     "class": data.get("class"),
-                                     "mainSkills": [s.get("name") or (s.get("allGems") or [{}])[0].get("name")
-                                                    for s in (data.get("skills") or [])][:6],
-                                     "updated": data.get("updatedUtc")}}
-    if candidates:
-        out["otherCandidates"] = [c for c in candidates if c is not row][:10]
-    return out
+            lad = online.ladder_characters(league, ascendancy, scan=3000 if ascendancy else 1000,
+                                           classes=_class_names(e))
+            candidates = lad["characters"]
+            if not candidates:
+                raise PobError("No public ladder characters match these filters")
+            if pick == "top":
+                order = candidates
+            elif str(pick).isdigit():
+                idx = int(pick) - 1
+                if not 0 <= idx < len(candidates):
+                    raise PobError(f"Rank {pick} is out of range (1-{len(candidates)})")
+                order = candidates[idx:]
+            else:
+                order = candidates[:200]
+                _random.shuffle(order)
+            data = None
+            for i, cand in enumerate(order[:15] if skill else order[:3]):
+                if cancel.is_set():
+                    raise PobError("Cancelled")
+                progress(i, 15 if skill else 3, f"reading {cand['character']} (rank {cand['rank']})")
+                try:
+                    items = online._items_of(cand["account"], cand["character"])
+                except PobError as exc:
+                    if "rate" in str(exc) or "allows only" in str(exc):
+                        raise
+                    continue
+                summ = online.gear_summary(items)
+                if not summ["mainSkill"] or (skill and not online._skill_matches(summ, skill)):
+                    continue
+                passives = online._passives_of(cand["account"], cand["character"])
+                data = online.character_json({"items": items, "passives": passives})
+                row = {**cand, "mainSkill": summ["mainSkill"]}
+                break
+            if data is None:
+                raise PobError("None of the characters checked " +
+                               (f"has {skill} as their main skill" if skill else "could be read") +
+                               "; try again (picks are random) or loosen the filters")
+        import json as _json
+        target = _use_game("poe1")
+        res = target.call("import_character", {"character_json": _json.dumps(data),
+                                                "main_skill": (row or {}).get("mainSkill")})
+        target.loaded = True
+        _history.clear()
+        _source.clear()
+        out = {"loaded": res, "ladder": {**row, "league": league or online.current_league("poe1")}}
+        if candidates:
+            out["otherCandidates"] = [c for c in candidates[:40] if c["character"] != row["character"]][:10]
+        return out
+
+    return await _run_with_progress(ctx, work)
 
 
 @mcp.tool()
 def price_check(names: list[str] | None = None, league: str | None = None) -> dict:
-    """Current poe.ninja prices (chaos and divine) for unique items by name. With no names,
+    """Current poe.ninja prices for unique items by name: chaos and divine for Path of Exile 1,
+    exalted, divine and chaos for Path of Exile 2 (the game of the loaded build). With no names,
     prices every unique equipped in the build and gives the total. `league` defaults to the
     current challenge league."""
     total = None
@@ -970,10 +1098,13 @@ def price_check(names: list[str] | None = None, league: str | None = None) -> di
         if not names:
             return {"prices": [], "note": "No uniques equipped"}
         total = True
-    res = online.unique_prices(names, league)
+    game = _engine().game
+    res = online.unique_prices(names, league, game=game)
     if total:
         res["totalChaos"] = round(sum(p.get("chaos") or 0 for p in res["prices"]), 1)
         res["totalDivine"] = round(sum(p.get("divine") or 0 for p in res["prices"]), 2)
+        if game == "poe2":
+            res["totalExalted"] = round(sum(p.get("exalted") or 0 for p in res["prices"]), 1)
     return res
 
 
@@ -1146,6 +1277,7 @@ async def find_timeless_jewel(
     finds the same seed with any conqueror. With apply=true the best result (the rebuilt tree
     when rebuild >= 1) is put in the build; undo_last_change reverts it. Glorious Vanity is not
     supported yet. Takes a few minutes with rebuild, reports progress and can be cancelled."""
+    _only_poe1("The timeless jewel finder", "needs seed data that Path of Building for PoE2 doesn't include yet")
     from .timeless import find
 
     e = _engine()
@@ -1270,6 +1402,7 @@ def import_character(account: str | None = None, character: str | None = None, r
     with its #1234 suffix, and character name; the profile's Characters tab must be public),
     or from a saved character JSON file (json_path). Passive tree, jewels, items and gems are
     imported, like PoB's Import tab."""
+    _only_poe1("Character import")
     if json_path:
         p = Path(os.path.expanduser(json_path))
         if not p.is_absolute():
@@ -1322,6 +1455,7 @@ def list_cluster_jewel_options(size: Literal["Large", "Medium", "Small"] = "Larg
     with passive counts, sockets and the notable limit. With `skill` (e.g. "Fire Damage"): every
     notable that can roll with it, whether it's a prefix or suffix, and its stats. Create one
     with a create_cluster_jewel edit."""
+    _only_poe1("Cluster jewels", "don't exist in Path of Exile 2")
     return _call("cluster_jewel_options", {"size": size, "skill": skill, "item_level": item_level},
                  need_build=False)
 
@@ -1342,15 +1476,16 @@ def rank_gear_upgrades(weights: dict[str, float] | None = None, slots: list[str]
 
 
 @mcp.tool()
-def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos",
+def budget_upgrades(budget: float, currency: Literal["chaos", "divine", "exalted"] | None = None,
                     weights: dict[str, float] | None = None, slots: list[str] | None = None,
                     top: int = 10, league: str | None = None, max_loss: float = 5) -> dict:
-    """The best gear upgrades you can buy for `budget` (in chaos or divine).
+    """The best gear upgrades you can buy for `budget` (in `currency`: chaos, divine or exalted;
+    by default chaos for Path of Exile 1 and exalted for Path of Exile 2).
 
     Uniques: every unique that fits each gear slot is tried in PoB (default rolls, latest
     variant) and scored by `weights` (default main DPS 1 + TotalEHP 0.5); those that score
     better than what is equipped are priced with poe.ninja and the ones within budget are
-    listed with their gain per chaos. A unique that costs more than `max_loss` % of DPS, EHP,
+    listed with their gain per chaos (per exalted in PoE2). A unique that costs more than `max_loss` % of DPS, EHP,
     life or a max hit is not counted as an upgrade (raise it to allow trade-offs). `plan` is the best set to buy with the whole budget (one
     item per slot, most gain per chaos first), with the stats of buying them all together.
     Rares can't be priced automatically, so for the slots where a single better mod gains the
@@ -1366,33 +1501,45 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
     top = max(1, min(top, 30))
     max_loss = max(0.0, min(float(max_loss), 100.0))
     found = _call("unique_upgrades", {"weights": weights, "slots": slots, "max_loss": max_loss})
-    table = online.unique_price_table(league)
+    game = _engine().game
+    table = online.unique_price_table(league, game=game)
     prices = table["prices"]
-    rate = next((p["chaos"] / p["divine"] for p in prices.values()
-                 if p.get("divine") and p["divine"] >= 1 and p.get("chaos")), None)
-    if currency == "divine" and not rate:
-        raise PobError("Could not work out the divine price from poe.ninja; give the budget in chaos")
-    budget_chaos = budget * rate if currency == "divine" else budget
+    unit = table["unit"]                    # what the game trades in: chaos (PoE1) or exalted (PoE2)
+    Unit = unit.capitalize()
+    currency = currency or unit
+    def unit_per(cur):
+        # from the dearest item priced in both, where rounding matters least
+        both = [p for p in prices.values() if p.get(cur) and p[cur] >= 1 and p.get(unit)]
+        best = max(both, key=lambda p: p[cur], default=None)
+        return best[unit] / best[cur] if best else None
+
+    rate = None                             # `unit` per one `currency`
+    if currency != unit:
+        rate = unit_per(currency)
+        if not rate:
+            raise PobError(f"Could not work out the {currency} price from poe.ninja; give the budget in {unit}")
+    budget_u = budget * rate if rate else budget
+    per_divine = unit_per("divine")
     affordable, too_dear, unpriced = [], [], []
     for u in found["upgrades"]:
         price = prices.get(u["name"].lower())
         if not price:
             unpriced.append(u["name"])
             continue
-        entry = {**u, "chaos": price["chaos"], "divine": price.get("divine"), "listings": price.get("listings"),
-                 "scorePerChaos": round(u["score"] / max(price["chaos"], 1.0), 3)}
+        entry = {**u, unit: price[unit], "divine": price.get("divine"), "listings": price.get("listings"),
+                 f"scorePer{Unit}": round(u["score"] / max(price[unit], 1.0), 3)}
         if price.get("variant"):
             entry["pricedVariant"] = price["variant"]
-        if u["slot"] in ("Body Armour", "Weapon 1"):
+        if game == "poe1" and u["slot"] in ("Body Armour", "Weapon 1"):
             entry["priceNote"] = "unlinked price; a 6-link costs more"
         # replacing something far more valuable usually means PoB isn't counting what it does
         old = prices.get(str(u.get("replaces") or "").split(",")[0].strip().lower())
-        if old and old["chaos"] > 5 * max(price["chaos"], 1.0) and old["chaos"] > budget_chaos:
-            entry["replacesWorthChaos"] = old["chaos"]
+        if old and old[unit] > 5 * max(price[unit], 1.0) and old[unit] > budget_u:
+            entry[f"replacesWorth{Unit}"] = old[unit]
             entry["caution"] = ("replaces an item worth far more than this one: PoB is probably not counting "
                                 "everything it does, so this is left out of the plan")
-        (affordable if price["chaos"] <= budget_chaos else too_dear).append(entry)
-    plan = online.pick_within_budget([c for c in affordable if "caution" not in c], budget_chaos)
+        (affordable if price[unit] <= budget_u else too_dear).append(entry)
+    plan = online.pick_within_budget([c for c in affordable if "caution" not in c], budget_u, price=unit)
     together = None
     keys = list(dict.fromkeys([*found["weights"], "TotalEHP", "Life", "PhysicalMaximumHitTaken"]))
     while plan:
@@ -1408,7 +1555,7 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
                     if k in keys and isinstance(v, dict) and v.get("pct") is not None}
         if len(plan) == 1 or min(together.values(), default=0) >= -max_loss:
             break
-        plan = sorted(plan, key=lambda c: c["scorePerChaos"])[1:]
+        plan = sorted(plan, key=lambda c: c[f"scorePer{Unit}"])[1:]
     searches = []
     try:
         rare = _call("gear_upgrades", {"weights": weights, "slots": slots, "per_slot": 1})["upgrades"][:3]
@@ -1423,14 +1570,14 @@ def budget_upgrades(budget: float, currency: Literal["chaos", "divine"] = "chaos
                                              max_price=budget, currency=currency)
             searches.append({"slot": r["slot"], "item": r["item"], "bestSingleMod": r["add"],
                              "replaces": r.get("replaces"), "score": r["score"],
-                             **online.trade_url(table["league"], query)})
+                             **online.trade_url(table["league"], query, game=game)})
         except PobError:
             continue
     return {
         "league": table["league"], "budget": budget, "currency": currency,
-        "budgetChaos": round(budget_chaos, 1), "chaosPerDivine": round(rate, 1) if rate else None,
+        f"budget{Unit}": round(budget_u, 1), f"{unit}PerDivine": round(per_divine, 1) if per_divine else None,
         "weights": found["weights"],
-        "plan": {"buy": plan, "totalChaos": round(sum(c["chaos"] for c in plan), 1),
+        "plan": {"buy": plan, f"total{Unit}": round(sum(c[unit] for c in plan), 1),
                  "statsTogetherPct": together} if plan else None,
         "uniquesWithinBudget": sorted(affordable, key=lambda c: -c["score"])[:top],
         "bestOverBudget": sorted(too_dear, key=lambda c: -c["score"])[:3],
@@ -1620,14 +1767,35 @@ def main():
     global engine
     ap = argparse.ArgumentParser(description="Path of Building MCP server")
     ap.add_argument("--pob-path", help="Path to a PathOfBuilding checkout (or set POB_PATH)")
+    ap.add_argument("--pob2-path", help="Path to a PathOfBuilding-PoE2 checkout (or set POB2_PATH)")
     ap.add_argument("--log-level", default=os.environ.get("POB_MCP_LOG", "INFO"))
     args = ap.parse_args()
 
     logging.basicConfig(level=args.log_level.upper(), stream=sys.stderr,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     _protect_stdout()
-    engine = PobEngine(args.pob_path)
+    # One engine per game that is set up; the first is the default until a build is loaded.
+    for path, env in ((args.pob_path, "POB_PATH"), (args.pob2_path, "POB2_PATH")):
+        path = path or os.environ.get(env)
+        if path:
+            try:
+                e = PobEngine(path)
+                engines.setdefault(e.game, e)
+            except PobError as exc:
+                log.warning("%s: %s", env, exc)
+    for game in GAMES:  # default checkout locations
+        if game not in engines:
+            try:
+                e = PobEngine(None, game)
+                e.game
+                engines[game] = e
+            except PobError:
+                pass
+    if not engines:
+        engines["poe1"] = PobEngine(args.pob_path)  # reports what to install on first use
+    engine = engines.get("poe1") or next(iter(engines.values()))
     engine.warm_up()  # boot PoB in the background (~5 s) while the client connects
+    log.info("Games set up: %s", ", ".join(GAME_NAMES[g] for g in engines) or "none")
     mcp.run("stdio")
 
 

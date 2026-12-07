@@ -54,6 +54,7 @@ OVERCAP = {
     "ChaosResist": "ChaosResistOverCap",
 }
 ELE_RESISTS = ["FireResist", "ColdResist", "LightningResist"]
+ATTR_NAMES = ("Strength", "Dexterity", "Intelligence")  # PoE2 attribute node picks
 
 PENALTY = 20.0  # utility lost per unit of relative shortfall on a constraint
 
@@ -76,6 +77,7 @@ class _State:
     masteries: dict[int, int]
     stats: dict[str, float]
     utility: float
+    attrs: tuple | None = None  # PoE2: how many attribute nodes take Strength, Dexterity, Intelligence
 
 
 @dataclass
@@ -101,6 +103,7 @@ class TreeOptimizer:
     log: object = None
     only: list | None = None             # node ids the tree may use (leveling stages)
     mastery_effects: dict | None = None  # {mastery id: effect}: offer just that effect
+    attribute_of: dict | None = None     # PoE2 {attribute node id: 1|2|3}: these picks are given
     check_validity: bool = True          # keep attribute requirements and unreserved mana/life
     total: int | None = None             # total points for the tree (overrides `points`)
     explain: bool = True                 # value each added/removed branch in the result
@@ -133,6 +136,8 @@ class TreeOptimizer:
                 params[k] = getattr(self, k)
         if self.mastery_effects:
             params["mastery_effects"] = {str(k): v for k, v in self.mastery_effects.items()}
+        if self.attribute_of:
+            params["attribute_of"] = {str(k): v for k, v in self.attribute_of.items()}
         t = time.time()
         model = (self.pool.tree_model(params) if self.pool and not base_only
                  else self.engine.call("tree_model", params))
@@ -153,6 +158,8 @@ class TreeOptimizer:
                 for m in r.get("m") or []:
                     if m.get("d") is not None:
                         m["d"] = extend(m["d"])
+            if model.get("attributes"):
+                model["attributes"]["d"] = [extend(d) for d in model["attributes"]["d"]]
             model["stats"] = names + [a + "+overcap" for a, _ in pairs]
             for a, b in pairs:
                 model["base"][a + "+overcap"] = model["base"][a] + model["base"][b]
@@ -162,13 +169,18 @@ class TreeOptimizer:
         # nodes further than this from the current tree can't be reached in one step
         return self.reach if self.reach is not None else self.swap_radius + self.fill_step
 
-    def _apply(self, nodes, masteries, undo=False):
-        return self.engine.call("set_tree", {
+    def _apply(self, nodes, masteries, undo=False, attrs=None):
+        params = {
             "nodes": nodes,
             "masteries": {str(k): v for k, v in masteries.items()},
             "stats": self.stat_names,
             "no_undo": not undo,
-        })
+        }
+        if attrs is not None:
+            params["attributes"] = list(attrs)
+        if self.attribute_of:
+            params["attribute_of"] = {str(k): v for k, v in self.attribute_of.items()}
+        return self.engine.call("set_tree", params)
 
     # -- scoring ----------------------------------------------------------------------
     def _weights(self):
@@ -303,9 +315,23 @@ class TreeOptimizer:
             if len(vs) > 1:
                 row(vs, [1.0] * len(vs), -np.inf, 1)
 
+        # PoE2 attribute nodes: n_j = how many chosen attribute nodes take option j
+        attrs = model.get("attributes")
+        attr_k = [k for k, r in enumerate(nodes) if r.get("attr") is not None]
+        nvar = []
+        if attrs and attr_k:
+            nvar = [var(0, len(attr_k), obj_of(attrs["d"][j]), True) for j in range(3)]
+            row(nvar + [x[k] for k in attr_k], [1.0] * 3 + [-1.0] * len(attr_k), 0, 0, "attributes")
+
         # linear stat change: list of (var, coef) and the constant from the current tree
         def stat_terms(i):
             cols, vals, const = [], [], 0.0
+            for j, v in enumerate(nvar):
+                dj = attrs["d"][j][i]
+                if dj:
+                    cols.append(v)
+                    vals.append(dj)
+                    const -= attrs["current"][j] * dj
             for k, r in enumerate(nodes):
                 d = r.get("d")
                 if d and d[i]:
@@ -429,6 +455,23 @@ class TreeOptimizer:
             for k, e in sel.items():
                 start[y[(k, e)][0]] = 1
             D = self._delta(nodes, len(stats), on - cur_on, cur_on - on, sel, cur_sel)
+            if nvar:
+                # attribute nodes keep their picks; new ones take the option worth most, and an
+                # allocated one without a pick counts as that option too
+                cnt = [int(c) for c in attrs["current"]]
+                best_j = max(range(3), key=lambda j: obj_of(attrs["d"][j]))
+                for k in attr_k:
+                    a = nodes[k].get("attr") or 0
+                    if k in on and (k not in cur_on or a == 0):
+                        cnt[best_j] += 1
+                        for i, v in enumerate(attrs["d"][best_j]):
+                            D[i] += v
+                    elif k in cur_on and k not in on and a:
+                        cnt[a - 1] -= 1
+                        for i, v in enumerate(attrs["d"][a - 1]):
+                            D[i] -= v
+                for j in range(3):
+                    start[nvar[j]] = cnt[j]
             for (s_col, _), c in zip(slacks, [c for c in self.constraints if c.lin in idx]):
                 start[s_col] = max(0.0, self._target(c) - base[c.lin] - D[idx[c.lin]])
             if z is not None:
@@ -525,11 +568,14 @@ class TreeOptimizer:
         chosen = [nodes[k]["id"] for k in range(len(nodes))
                   if sol[x[k]] > 0.5 and nodes[k]["type"] != "ClassStart"]
         mast = {nodes[k]["id"]: e for (k, e), (v, _) in y.items() if sol[v] > 0.5}
+        attr_counts = tuple(int(round(sol[v])) for v in nvar) if nvar else None
         info = {"status": status, "seconds": round(time.time() - t0, 1), "vars": n, "rows": len(rows), "warm": warm_ok,
                 "greedy_adds": len(on - cur_on) if greedy_used else 0, "greedy_problems": greedy_problems,
                 "warm_problems": bad[:5] or None,
                 "objective": inc["obj"] if status == "stalled" else h.getInfo().objective_function_value}
-        return (chosen, mast), info
+        if attr_counts is not None:
+            info["attributes"] = dict(zip(attrs.get("names") or ["Strength", "Dexterity", "Intelligence"], attr_counts))
+        return (chosen, mast, attr_counts), info
 
     # -- greedy start for the solver ----------------------------------------------------
     def _delta(self, nodes, nstat, added, removed, sel, cur_sel):
@@ -831,7 +877,8 @@ class TreeOptimizer:
         start_mast = {r["id"]: m["e"] for r in model["nodes"] for m in (r.get("m") or []) if m.get("sel")}
         start_stats = dict(base)
         rows = {r["id"]: r for r in model["nodes"]}
-        cur = _State(start_nodes, start_mast, dict(base), self.utility(base))
+        start_attrs = tuple(model["attributes"]["current"]) if model.get("attributes") else None
+        cur = _State(start_nodes, start_mast, dict(base), self.utility(base), start_attrs)
         if used > self.total_points:
             # over budget (a forced pick was just allocated): any tree within the points beats it
             cur.utility = -math.inf
@@ -857,9 +904,9 @@ class TreeOptimizer:
             if res is None:
                 notes.append(f"iteration {it}: solver gave no tree ({info.get('status')})")
                 break
-            nodes, mast = res
+            nodes, mast, attrs = res
             tried.add(radius)
-            if set(nodes) == set(cur.nodes) and mast == cur.masteries:
+            if set(nodes) == set(cur.nodes) and mast == cur.masteries and (attrs is None or attrs == cur.attrs):
                 self.history.append({"iter": it, "radius": radius, "result": "no change", **info})
                 # the linear model is at its optimum within this radius: look further once,
                 # unless a larger step was already tried on this model
@@ -867,11 +914,11 @@ class TreeOptimizer:
                     break
                 radius *= 2
                 continue
-            out = self._apply(nodes, mast)
+            out = self._apply(nodes, mast, attrs=attrs)
             if out.get("missing") or out.get("disconnected"):
                 self.history.append({"iter": it, "radius": radius, "result": "invalid tree",
                                      "missing": out.get("missing"), "disconnected": out.get("disconnected"), **info})
-                self._apply(cur.nodes, cur.masteries)
+                self._apply(cur.nodes, cur.masteries, attrs=cur.attrs)
                 radius //= 2
                 if radius < 1:
                     break
@@ -881,7 +928,7 @@ class TreeOptimizer:
                      "ehp": out["stats"].get("TotalEHP"), "solver": info}
             if u > cur.utility + 1e-5:
                 gain = u - cur.utility
-                cur = _State(nodes, mast, out["stats"], u)
+                cur = _State(nodes, mast, out["stats"], u, attrs)
                 if u > best.utility:
                     best = cur
                 entry["result"] = "accepted"
@@ -904,7 +951,7 @@ class TreeOptimizer:
                 if viol:
                     entry["violations"] = viol
                 self.history.append(entry)
-                self._apply(cur.nodes, cur.masteries)
+                self._apply(cur.nodes, cur.masteries, attrs=cur.attrs)
                 # Rejected only because a constraint the model expected to hold was missed for
                 # real (max hits and the like are not quite linear): aim above it by the miss
                 # and solve the same step again, instead of giving up on steps this size.
@@ -926,7 +973,7 @@ class TreeOptimizer:
                     break
 
         # leave the best tree applied, as one undo step
-        final = self._apply(best.nodes, best.masteries, undo=True)
+        final = self._apply(best.nodes, best.masteries, undo=True, attrs=best.attrs)
         stats = final["stats"]
         before, after = set(start_nodes), set(best.nodes)
         names = {i: r.get("name") for i, r in rows.items()}
@@ -948,8 +995,10 @@ class TreeOptimizer:
                        for k in [self.dps_stat, "TotalEHP", *self.hit_stats] if k in stats},
             "utility": {"start": round(self.utility(start_stats), 5), "final": round(best.utility, 5)},
             "violations": self._violations(stats),
-            "added": sorted(n for n in (names.get(i) for i in after - before) if n),
-            "removed": sorted(n for n in (names.get(i) for i in before - after) if n),
+            "added": sorted(n for n in (names.get(i) for i in after - before if rows.get(i, {}).get("attr") is None) if n),
+            "removed": sorted(n for n in (names.get(i) for i in before - after if rows.get(i, {}).get("attr") is None) if n),
+            "attributeNodes": ({"before": dict(zip(ATTR_NAMES, start_attrs)), "after": dict(zip(ATTR_NAMES, best.attrs))}
+                               if best.attrs is not None and start_attrs is not None else None),
             "changes": changes,
             "iterations": it,
             "measurements": measured,
@@ -1148,6 +1197,8 @@ def plan_leveling(engine, levels=None, mode: str = "balanced", weights=None, poo
     final = engine.call("tree_model", {"stats": ["@dps"], "lenient": True, "radius": 0})
     final_ids = [r["id"] for r in final["nodes"] if r["alloc"] and r["type"] != "ClassStart"]
     final_mast = {r["id"]: m["e"] for r in final["nodes"] for m in (r.get("m") or []) if m.get("sel")}
+    # PoE2: each stage's attribute nodes take the final tree's picks
+    final_attr = {r["id"]: r["attr"] for r in final["nodes"] if r["alloc"] and r.get("attr")}
     names = {r["id"]: r for r in final["nodes"]}
     allowed = set(final_ids)
     plan, prev_nodes, prev_mast = [], [], {}
@@ -1163,6 +1214,7 @@ def plan_leveling(engine, levels=None, mode: str = "balanced", weights=None, poo
             budget = min(stage["budget"], len(final_ids))
             left = max(30.0, (max_seconds - (time.time() - t0)) / (len(levels) - n))
             opt = TreeOptimizer(engine, mode=mode, weights=weights, only=final_ids, mastery_effects=final_mast,
+                                attribute_of=final_attr or None,
                                 keep=list(prev_nodes), total=budget, check_validity=False, explain=False,
                                 pool=pool, cancel=cancel, max_seconds=left, mip_seconds=5)
             res = opt.run()
@@ -1188,7 +1240,8 @@ def plan_leveling(engine, levels=None, mode: str = "balanced", weights=None, poo
                     mast = dict(state.masteries)
                     mast.update({i: final_mast[i] for i in order if i in final_mast})
                     out = engine.call("set_tree", {"nodes": state.nodes + order, "no_undo": True,
-                                                   "masteries": {str(k): v for k, v in mast.items()}})
+                                                   "masteries": {str(k): v for k, v in mast.items()},
+                                                   "attribute_of": {str(k): v for k, v in final_attr.items()}})
                     if not out.get("missing") and not out.get("disconnected"):
                         state = _State(state.nodes + order, mast, {}, 0.0)
                         res["points"]["used"] = out["used"]

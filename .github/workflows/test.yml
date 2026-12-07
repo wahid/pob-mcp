@@ -21,10 +21,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Get Path of Building
-        run: git clone --depth 1 https://github.com/PathOfBuildingCommunity/PathOfBuilding pob
+        run: |
+          git clone --depth 1 https://github.com/PathOfBuildingCommunity/PathOfBuilding pob
+          git clone --depth 1 https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2 pob2
       - name: Install
         run: pip install -e ".[test]"
       - name: Test
         env:
           POB_PATH: ${{ github.workspace }}/pob
+          POB2_PATH: ${{ github.workspace }}/pob2
         run: pytest -q

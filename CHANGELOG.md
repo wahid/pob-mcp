@@ -7,6 +7,10 @@ Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingC
   both games: a loaded build picks its game, and `new_build` takes `game: "poe2"`.
 - PoB for PoE2's Lua extensions (`?.`, `continue`, `+=` after `then`, `|a| -> expr`) are
   rewritten so it runs on the LuaJIT that ships with lupa.
+- Safe navigation is rewritten for any operand and for method calls (`(a or b)?.:lower()`,
+  `a?:m()`), which PoB for PoE1 2.69.1 started using; without this it no longer starts.
+- Works with PoB versions where new item and config sets add themselves to the set list
+  (no duplicate sets).
 - Summary, warnings and the optimiser count PoE2 points (level − 1 + 24 quest points) and
   weapon-set passives once; weapon-set passives are kept fixed by the optimiser.
 - Attribute nodes: `set_attribute` edit and an `attribute` field on `allocate_node` /

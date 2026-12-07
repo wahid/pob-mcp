@@ -56,20 +56,17 @@ local function readAll(name)
 end
 -- PoB for PoE2 also uses safe navigation (`a?.b`, `a?.[k]`), which stock LuaJIT lacks:
 -- rewrite it to `(a or {}).b` / `(a or {})[k]` outside string literals and comments.
+-- Safe navigation: `a?.b`, `a?.[k]`, and method calls `a?:m()` / `a?.:m()`, where the operand
+-- can be any primary expression (`(x or y)?.:lower()`, `f(x).y?.z`). Fields become
+-- `(a or {}).b`; method calls go through an object whose methods all return nil.
+__pob_nilobj = setmetatable({}, { __index = function() return function() return nil end end })
 local function fixSafeNav(src)
-	local out, i, n = {}, 1, #src
-	local codeStart = 1
-	local function flushCode(upto)
-		if upto >= codeStart then
-			local code = src:sub(codeStart, upto)
-			code = code:gsub("([%a_][%w_%.]*)%?%.%[", "(%1 or {})[")
-			code = code:gsub("([%a_][%w_%.]*)%?%.([%a_])", "(%1 or {}).%2")
-			out[#out + 1] = code
-		end
-	end
+	-- a copy with string and comment contents blanked, so positions line up but `?`, brackets
+	-- and quotes inside literals are ignored
+	local mask, i, n = {}, 1, #src
 	while i <= n do
 		local c = src:sub(i, i)
-		local lit_end
+		local lit_end, keep = nil, 0
 		if c == '"' or c == "'" then
 			local j = i + 1
 			while j <= n do
@@ -78,31 +75,83 @@ local function fixSafeNav(src)
 				elseif d == c or d == "\n" then break
 				else j = j + 1 end
 			end
-			lit_end = j
+			lit_end, keep = math.min(j, n), 1
 		elseif c == "[" and src:match("^%[=*%[", i) then
 			local eq = src:match("^%[(=*)%[", i)
 			local _, e = src:find("]" .. eq .. "]", i, true)
-			lit_end = e or n
+			lit_end, keep = e or n, 1
 		elseif c == "-" and src:sub(i, i + 1) == "--" then
 			local eq = src:match("^%-%-%[(=*)%[", i)
+			local e
 			if eq then
-				local _, e = src:find("]" .. eq .. "]", i, true)
-				lit_end = e or n
+				_, e = src:find("]" .. eq .. "]", i, true)
 			else
-				lit_end = (src:find("\n", i, true) or n + 1) - 1
+				e = (src:find("\n", i, true) or n + 1) - 1
 			end
+			lit_end = e or n
 		end
 		if lit_end then
-			flushCode(i - 1)
-			out[#out + 1] = src:sub(i, lit_end)
+			-- strings keep their quotes (so they still read as an operand); comments go blank
+			local len = lit_end - i + 1
+			if keep == 1 and len >= 2 then
+				mask[#mask + 1] = c .. ("_"):rep(len - 2) .. src:sub(lit_end, lit_end)
+			else
+				mask[#mask + 1] = src:sub(i, lit_end):gsub("[^\n]", " ")
+			end
 			i = lit_end + 1
-			codeStart = i
 		else
+			mask[#mask + 1] = c
 			i = i + 1
 		end
 	end
-	flushCode(n)
-	return table.concat(out)
+	local m = table.concat(mask)
+	if not m:find("?", 1, true) then return src end
+	local closer = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+	local function operandStart(q)
+		local j = q - 1
+		while j >= 1 do
+			local c = m:sub(j, j)
+			if closer[c] then
+				local depth, open = 0, closer[c]
+				while j >= 1 do
+					local d = m:sub(j, j)
+					if d == c then depth = depth + 1 elseif d == open then depth = depth - 1 end
+					if depth == 0 then break end
+					j = j - 1
+				end
+				j = j - 1
+			elseif c == '"' or c == "'" then
+				local k = j - 1
+				while k >= 1 and m:sub(k, k) ~= c do k = k - 1 end
+				j = k - 1
+			elseif c:match("[%w_%.:]") then
+				j = j - 1
+			else
+				break
+			end
+		end
+		return j + 1
+	end
+	local function edit(str, s, q, skip, open, close)
+		return str:sub(1, s - 1) .. open .. str:sub(s, q - 1) .. close .. str:sub(q + skip)
+	end
+	local guard = 0
+	while true do
+		local q = m:find("?", 1, true)
+		if not q or guard > 10000 then break end
+		guard = guard + 1
+		local after = m:sub(q + 1, q + 2)
+		local skip, close
+		if after == ".:" then skip, close = 2, " or __pob_nilobj)"      -- a?.:m()  -> (a or nil-obj):m()
+		elseif after:sub(1, 1) == ":" then skip, close = 1, " or __pob_nilobj)" -- a?:m()
+		elseif after:sub(1, 1) == "." then skip, close = 1, " or {})"   -- a?.b / a?.[k]
+		else break end
+		local s = operandStart(q)
+		if after == ".[" then skip = 2 end   -- a?.[k] -> (a or {})[k]
+		src = edit(src, s, q, skip, "(", close)
+		m = edit(m, s, q, skip, "(", close)
+	end
+	return src
 end
 
 -- ...and `continue` inside loops: `goto __continue_N` with `::__continue_N::` placed just
@@ -4811,6 +4860,11 @@ function API.item_sets()
 	return { itemSets = res }
 end
 
+local function isIn(list, v)
+	for _, x in ipairs(list) do if x == v then return true end end
+	return false
+end
+
 function EDIT.add_item_set(e, notes)
 	local itemsTab = B().itemsTab
 	local set = itemsTab:NewItemSet()
@@ -4820,7 +4874,7 @@ function EDIT.add_item_set(e, notes)
 			if not slot.nodeId then set[slotName] = { selItemId = slot.selItemId, active = slot.active } end
 		end
 	end
-	table.insert(itemsTab.itemSetOrderList, set.id)
+	if not isIn(itemsTab.itemSetOrderList, set.id) then table.insert(itemsTab.itemSetOrderList, set.id) end   -- newer PoB adds it itself
 	itemsTab:SetActiveItemSet(set.id)
 	itemsTab:AddUndoState()
 	notes[#notes + 1] = ("Added item set %d (%s)%s and made it active"):format(#itemsTab.itemSetOrderList, set.title,
@@ -4880,7 +4934,7 @@ function EDIT.add_config_set(e, notes)
 		if v == json.null then v = nil end
 		set.input[k] = v
 	end
-	table.insert(configTab.configSetOrderList, set.id)
+	if not isIn(configTab.configSetOrderList, set.id) then table.insert(configTab.configSetOrderList, set.id) end   -- newer PoB adds it itself
 	configTab:SetActiveConfigSet(set.id)
 	configTab:AddUndoState()
 	notes[#notes + 1] = ("Added config set %d (%s) and made it active"):format(#configTab.configSetOrderList, set.title)

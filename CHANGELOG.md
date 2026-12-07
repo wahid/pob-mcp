@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2).
 - Set `POB2_PATH` (or `--pob2-path`, or clone to `~/PathOfBuilding-PoE2`). One server runs
@@ -20,6 +20,10 @@ Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingC
   and a group's other gems no longer block an edit.
 - Prices from poe.ninja's PoE2 economy (exalted, divine, chaos); `budget_upgrades` budgets in
   exalted by default and accepts `currency: "exalted"`; trade links use the PoE2 trade site.
+- The model picks the game: lookup tools (`search_gems`, `search_uniques`, `list_classes`,
+  `list_keystones`, `find_passive_nodes`, `list_item_mods`, `price_check`, ...) take `game`, every
+  result includes `game`, and the server instructions explain how to tell PoE1 from PoE2 and to
+  ask when unsure. Lookups for the other game don't disturb the loaded build.
 - PoE1-only tools (timeless jewels, cluster jewels, character import) say so on a PoE2 build.
 - `popular_builds` and `load_ladder_build` work again. poe.ninja's build data is now internal and
   behind bot protection, so they read the official pathofexile.com ladder and public

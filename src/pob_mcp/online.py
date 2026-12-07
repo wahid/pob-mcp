@@ -18,7 +18,7 @@ import urllib.request
 
 from .engine import PobError
 
-USER_AGENT = "pathofbuilding-mcp/0.5.4 (Path of Building MCP server; personal use)"
+USER_AGENT = "pathofbuilding-mcp/0.6.0 (Path of Building MCP server; personal use)"
 NINJA = "https://poe.ninja/poe1/api/economy"
 NINJA2 = "https://poe.ninja/poe2/api/economy"
 POE = "https://www.pathofexile.com"

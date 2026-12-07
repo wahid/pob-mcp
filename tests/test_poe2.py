@@ -181,3 +181,42 @@ def test_server_switches_games(sample_xml):
 def test_poe2_prices_online():
     res = online.unique_prices(["Astramentis"], game="poe2")
     assert res["prices"] and res["prices"][0]["exalted"] is not None
+
+
+@requires_pob
+@requires_pob2
+def test_lookups_take_a_game(sample_xml):
+    """Lookup tools answer for the game asked for, say which game in the result, and leave the
+    loaded build (and its game) alone."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def go():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "pob_mcp", "--pob-path", str(POB_ROOT), "--pob2-path", str(POB2_ROOT),
+                  "--log-level", "WARNING"],
+        )
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                init = await s.initialize()
+                assert "poe2" in (init.instructions or "")
+                tools = {t.name: t for t in (await s.list_tools()).tools}
+                assert "game" in (getattr(tools["search_gems"], "input_schema", None) or tools["search_gems"].inputSchema)["properties"]
+
+                async def call(name, **a):
+                    res = await s.call_tool(name, a)
+                    assert not getattr(res, "is_error", False), res.content[0].text
+                    return json.loads(res.content[0].text)
+
+                await call("load_build", source=sample_xml)
+                assert (await call("search_gems", query="Spark"))["game"] == "poe1"
+                two = await call("search_gems", query="Spark", game="poe2")
+                assert two["game"] == "poe2" and two["gems"]
+                classes = await call("list_classes", game="poe2")
+                names = {c["name"] for c in classes["classes"]}
+                assert "Sorceress" in names and "Witch" in names and "Templar" not in names
+                summary = await call("get_build_summary")
+                assert summary["game"] == "poe1" and summary["mainSkill"] == "Vortex"
+
+    asyncio.run(go())

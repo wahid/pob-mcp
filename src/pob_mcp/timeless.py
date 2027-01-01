@@ -27,20 +27,32 @@ JEWELS = {
     "elegant hubris": ("Elegant Hubris", ["Cadiro", "Victario", "Caspiro"]),
     "heroic tragedy": ("Heroic Tragedy", ["Vorana", "Uhtred", "Medved"]),
 }
+# Path of Exile 2 (seed tables from Path of Building for PoE2; the rolls were worked out by
+# FrZRyZe, https://github.com/FrZRyZe/poe2-timeless-jewels)
+JEWELS2 = {
+    "heroic tragedy": ("Heroic Tragedy", ["Vorana", "Medved", "Olroth"]),
+    "undying hate": ("Undying Hate", ["Amanamu", "Kulemak", "Kurgal", "Tecrod", "Ulaman"]),
+}
+SEEDS = {"poe1": {"Lethal Pride": (10000, 18000, 1), "Brutal Restraint": (500, 8000, 1),
+                  "Militant Faith": (2000, 10000, 1), "Elegant Hubris": (2000, 160000, 20),
+                  "Heroic Tragedy": (100, 8000, 1)},
+         "poe2": {"Heroic Tragedy": (100, 8000, 1), "Undying Hate": (79, 30977, 1)}}
 
 
-def resolve(jewel: str, conqueror: str) -> tuple[str, str]:
+def resolve(jewel: str, conqueror: str, game: str = "poe1") -> tuple[str, str]:
+    jewels = JEWELS2 if game == "poe2" else JEWELS
     key = str(jewel or "").strip().lower()
-    if key not in JEWELS:
-        raise ValueError(f"Unknown timeless jewel {jewel!r}; one of: {', '.join(v[0] for v in JEWELS.values())}")
-    name, who = JEWELS[key]
+    if key not in jewels:
+        raise ValueError(f"Unknown timeless jewel {jewel!r}; one of: {', '.join(v[0] for v in jewels.values())}")
+    name, who = jewels[key]
     for c in who:
         if c.lower() == str(conqueror or "").strip().lower():
             return name, c
     raise ValueError(f"Unknown conqueror {conqueror!r} for {name}; one of: {', '.join(who)}")
 
 
-def trade_links(league: str, trade_ids: list[str] | None, conqueror_index: int, seeds: list[int]) -> dict:
+def trade_links(league: str, trade_ids: list[str] | None, conqueror_index: int, seeds: list[int],
+                game: str = "poe1") -> dict:
     """Trade searches for these seeds: with this conqueror, and with any conqueror (the
     conqueror only decides which keystone a keystone in radius becomes; the notables come
     from the seed alone)."""
@@ -53,8 +65,8 @@ def trade_links(league: str, trade_ids: list[str] | None, conqueror_index: int, 
                           "stats": [{"type": "count", "value": {"min": 1}, "filters": filters}]},
                 "sort": {"price": "asc"}}
 
-    exact = online.trade_url(league, query([trade_ids[conqueror_index - 1]]))
-    anyc = online.trade_url(league, query(trade_ids))
+    exact = online.trade_url(league, query([trade_ids[conqueror_index - 1]]), game=game)
+    anyc = online.trade_url(league, query(trade_ids), game=game)
     return {"trade": exact["url"], "tradeAnyConqueror": anyc["url"]}
 
 
@@ -64,7 +76,8 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
          rebuild: int = 2, apply: bool = True, max_seconds: float = 900, league: str | None = None,
          pool=None, progress=None, cancel=None) -> dict:
     t0 = time.time()
-    name, conq = resolve(jewel, conqueror)
+    game = engine.game
+    name, conq = resolve(jewel, conqueror, game)
 
     def say(msg):
         if progress:
@@ -247,7 +260,7 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
 
     # rebuilt results are scored against the rebuild without the jewel, the rest against the
     # current tree; within each group the order is by score
-    league = league or _league()
+    league = league or _league(game)
     applied = None
     if apply and results and results[0]["scoreGainPct"] > 0:
         best = results[0]
@@ -261,7 +274,7 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
         applied = {"seed": best["seed"], "socket": best["socket"], "treeRebuilt": bool(rebuilt)}
     for r in results:
         if league:
-            r.update(trade_links(league, scan.get("tradeIds"), scan["conquerorIndex"], [r["seed"]]))
+            r.update(trade_links(league, scan.get("tradeIds"), scan["conquerorIndex"], [r["seed"]], game))
     top_seeds = sorted({r["seed"] for r in results[:5]})
     out = {
         "jewel": name, "conqueror": conq, "mode": mode,
@@ -270,7 +283,7 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
         "alternatives": results[1:6],
         "applied": applied,
         "socketsScanned": len(scan["sockets"]),
-        "seedsPerSocket": _seed_count(name),
+        "seedsPerSocket": _seed_count(name, game),
         "pointValuePct": round(lam, 3),
         "seconds": round(time.time() - t0, 1),
         "note": ("scoreGainPct is the gain in the optimiser's score for this mode. "
@@ -283,7 +296,8 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
                    "tradeAnyConqueror link finds the same seed cheaper."),
     }
     if league and top_seeds:
-        out["tradeTopSeeds"] = trade_links(league, scan.get("tradeIds"), scan["conquerorIndex"], top_seeds).get("trade")
+        out["tradeTopSeeds"] = trade_links(league, scan.get("tradeIds"), scan["conquerorIndex"], top_seeds,
+                                           game).get("trade")
     if baseline:
         b = baseline["final"]
         out["rebuildWithoutJewel"] = {
@@ -313,20 +327,21 @@ def find(engine, jewel: str, conqueror: str, *, mode: str = "balanced", weights=
                           f"(every result replaces it, since only one Historic jewel counts).")
     else:
         out["verdict"] = f"No {name} seed checked improves this build."
+    if name == "Undying Hate":
+        out["note"] += (" Undying Hate also turns small passives in radius into Tribute, which the trials "
+                        "include; desecrated 'becomes' mods on a real jewel are not part of the search.")
     if name == "Militant Faith":
         out["note"] += " Militant Faith's devotion mods are random and not part of the search."
     return out
 
 
-def _league():
+def _league(game="poe1"):
     try:
-        return online.current_league()
+        return online.current_league(game)
     except Exception:  # noqa: BLE001 - offline: no trade links
         return None
 
 
-def _seed_count(name):
-    lo, hi, step = {"Lethal Pride": (10000, 18000, 1), "Brutal Restraint": (500, 8000, 1),
-                    "Militant Faith": (2000, 10000, 1), "Elegant Hubris": (2000, 160000, 20),
-                    "Heroic Tragedy": (100, 8000, 1)}.get(name, (0, 0, 1))
+def _seed_count(name, game="poe1"):
+    lo, hi, step = SEEDS[game].get(name, (0, 0, 1))
     return (hi - lo) // step + 1

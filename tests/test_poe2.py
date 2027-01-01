@@ -161,7 +161,8 @@ def test_server_switches_games(sample_xml):
                 assert summary["game"] == "poe2"
                 xml2 = json.loads((await s.call_tool("export_build", {"format": "xml"})).content[0].text)
                 res = await s.call_tool("find_timeless_jewel", {"jewel": "Elegant Hubris", "conqueror": "Cadiro"})
-                assert err(res) and "PoE2" in res.content[0].text
+                # PoE1 jewels aren't offered on a PoE2 build; the error names the PoE2 ones
+                assert err(res) and "Undying Hate" in res.content[0].text
 
                 res = await s.call_tool("load_build", {"source": sample_xml})
                 assert not err(res), res.content[0].text
@@ -220,3 +221,33 @@ def test_lookups_take_a_game(sample_xml):
                 assert summary["game"] == "poe1" and summary["mainSkill"] == "Vortex"
 
     asyncio.run(go())
+
+
+@requires_pob2
+def test_timeless_conquest_matches_worked_example(stormweaver):
+    """FrZRyZe's worked example (https://github.com/FrZRyZe/poe2-timeless-jewels): Heroic Tragedy
+    seed 6790 in socket 21984 turns its six notables into these."""
+    e = stormweaver
+    notables = [4810, 7782, 26563, 33229, 35564, 55568]
+    edit(e, *[{"op": "allocate_node", "node": n} for n in [21984, *notables]],
+         {"op": "equip_timeless", "name": "Heroic Tragedy", "conqueror": "Olroth", "seed": 6790, "node": 21984})
+    got = set(e.call("tree")["notables"])
+    assert {"Survival Plan", "Sensible Precautions", "Steel Bastion", "Spider's Lesson",
+            "Born of Middengard", "Firedancer"} <= got
+    assert not {"Crypt Keeper", "Touch of the Grave", "Bone Spike"} & got
+
+
+@requires_pob2
+@pytest.mark.parametrize("jewel,conqueror", [("Heroic Tragedy", "Vorana"), ("Undying Hate", "Kulemak")])
+def test_timeless_finder_poe2(stormweaver, jewel, conqueror):
+    from pob_mcp import timeless
+    e = stormweaver
+    e.call("auto_allocate", {})
+    used = e.call("summary")["passivePointsUsed"]
+    res = timeless.find(e, jewel, conqueror, rebuild=0, apply=False, max_seconds=120, league="Standard")
+    assert res["jewel"] == jewel and res["socketsScanned"] > 0
+    assert res["seedsPerSocket"] == {"Heroic Tragedy": 7901, "Undying Hate": 30899}[jewel]
+    assert res["best"]["trade"].startswith("https://www.pathofexile.com/trade2/search/poe2/Standard/")
+    assert e.call("summary")["passivePointsUsed"] == used   # apply=False leaves the build alone
+    with pytest.raises(ValueError, match="Undying Hate"):
+        timeless.resolve("Elegant Hubris", "Cadiro", "poe2")

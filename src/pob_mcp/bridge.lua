@@ -2213,7 +2213,8 @@ local function makeTimeless(name, conqueror, seed)
 	local want = tostring(e.name or ""):lower()
 	local src = uniqueByTitle(want)
 	if not src or src.baseName ~= "Timeless Jewel" then
-		error("Not a timeless jewel: " .. tostring(e.name) .. " (Lethal Pride, Brutal Restraint, Glorious Vanity, Elegant Hubris, Militant Faith, Heroic Tragedy)", 0)
+		error("Not a timeless jewel: " .. tostring(e.name) .. (gameId() == "poe2" and " (Heroic Tragedy, Undying Hate)"
+			or " (Lethal Pride, Brutal Restraint, Glorious Vanity, Elegant Hubris, Militant Faith, Heroic Tragedy)"), 0)
 	end
 	local raw = src:BuildRaw()
 	seed = tonumber(e.seed)
@@ -2224,9 +2225,10 @@ local function makeTimeless(name, conqueror, seed)
 		local variantLine = line:match("^{variant:[%d,]+}(.*)$")
 		local text = variantLine or line
 		if text:find("%(%d+%-%d+%)") and (text:find("under ") or text:find("name of ") or text:find("commemorate ")
-				or text:find("by ") or text:find("Templar ") or text:find("akhara of ")) then
+				or text:find("by ") or text:find("Templar ") or text:find("akhara of ") or text:find("tribute to ")) then
 			local who = text:match("under (.+)$") or text:match("name of (.+)$") or text:match("commemorate (.+)$")
-				or text:match("akhara of (.+)$") or text:match("by High Templar (.+)$") or text:match("by (.+)$")
+				or text:match("akhara of (.+)$") or text:match("by High Templar (.+)$") or text:match("tribute to (.+)$")
+				or text:match("by the line of (.+)$") or text:match("by (.+)$")
 			if who then conquerors[#conquerors + 1] = who end
 			if not found and who and (conq == "" or who:lower():find(conq, 1, true)) then
 				local lo, hi = text:match("%((%d+)%-(%d+)%)")
@@ -6145,10 +6147,21 @@ local TIMELESS = {
 	["heroic tragedy"] = { t = 6, who = { "Vorana", "Uhtred", "Medved" } },
 }
 
+-- PoE2: keyed by the jewel's alternate tree version, as PoB for PoE2's seed tables are
+local TIMELESS2 = {
+	["heroic tragedy"] = { t = 6, who = { "Vorana", "Medved", "Olroth" } },
+	["undying hate"] = { t = 7, who = { "Amanamu", "Kulemak", "Kurgal", "Tecrod", "Ulaman" } },
+}
+
+local function timelessTable()
+	return gameId() == "poe2" and TIMELESS2 or TIMELESS
+end
+
 local function timelessInfo(name, conqueror)
-	local info = TIMELESS[tostring(name or ""):lower()]
+	local info = timelessTable()[tostring(name or ""):lower()]
 	if not info then
-		error("Unknown timeless jewel: " .. tostring(name) .. " (Lethal Pride, Brutal Restraint, Militant Faith, Elegant Hubris, Heroic Tragedy, Glorious Vanity)", 0)
+		error("Unknown timeless jewel: " .. tostring(name) .. (gameId() == "poe2" and " (Heroic Tragedy, Undying Hate)"
+			or " (Lethal Pride, Brutal Restraint, Militant Faith, Elegant Hubris, Heroic Tragedy, Glorious Vanity)"), 0)
 	end
 	local idx
 	for i, who in ipairs(info.who) do
@@ -6163,7 +6176,7 @@ end
 -- the jewel's tree radius (all timeless jewels are Large)
 local function timelessRadiusIndex(name, conqueror)
 	local t = timelessInfo(name, conqueror)
-	local mult = t == 5 and 20 or 1
+	local mult = (t == 5 and gameId() == "poe1") and 20 or 1
 	local item = makeTimeless(name, conqueror, data.timelessJewelSeedMin[t] * mult)
 	return item.jewelRadiusIndex or 3
 end
@@ -6191,7 +6204,8 @@ function API.timeless_scan(p)
 	local build = B()
 	local spec = build.spec
 	local t, conqIdx, conqName = timelessInfo(p.jewel, p.conqueror)
-	if t == 1 then
+	local poe2 = gameId() == "poe2"
+	if t == 1 and not poe2 then
 		error("Glorious Vanity is not supported by the finder yet (its passives roll values per seed)", 0)
 	end
 	local ri = timelessRadiusIndex(p.jewel, p.conqueror)
@@ -6223,6 +6237,7 @@ function API.timeless_scan(p)
 	if p.lambda then lambda = p.lambda end
 
 	local legionNodes, legionAdditions = spec.tree.legion.nodes, spec.tree.legion.additions
+	local legionById = spec.tree.legion.nodesById
 	local nAdd = data.timelessJewelAdditions
 	local fakeId = 990000
 	local function fake(sd, kind)
@@ -6242,6 +6257,16 @@ function API.timeless_scan(p)
 		end
 		return repVal[idx]
 	end
+	-- PoE2 seed tables give the legion notable's id
+	local function replacementById(lid)
+		if repVal[lid] == nil then
+			local L = legionById and legionById[lid]
+			if not L then repVal[lid] = 0 repName[lid] = "?" return 0 end
+			repVal[lid] = val({ addNodes = { [fake(L.sd)] = true } })
+			repName[lid] = L.dn
+		end
+		return repVal[lid]
+	end
 	local function addition(idx)
 		if addVal[idx] == nil then
 			local A = legionAdditions[idx]
@@ -6250,6 +6275,26 @@ function API.timeless_scan(p)
 			addName[idx] = A.dn
 		end
 		return addVal[idx]
+	end
+	-- what a seed does to notable nid in socket sid: replacement value and name, extra value, addition names
+	local function conquest(seed, sid, nid, names)
+		if poe2 then
+			local lid = data.readLUT(seed, sid, nid, t)
+			if not lid then return nil, nil, 0, nil end
+			return replacementById(lid), names and repName[lid] or nil, 0, nil
+		end
+		local newVal, becomes, extra, adds = nil, nil, 0, names and {} or nil
+		for _, jd in ipairs(data.readLUT(seed, nid, t)) do
+			if jd >= nAdd then
+				local idx = jd + 1 - nAdd
+				newVal = replacement(idx)
+				if names then becomes = repName[idx] end
+			else
+				extra = extra + addition(jd + 1)
+				if names then adds[#adds + 1] = addName[jd + 1] end
+			end
+		end
+		return newVal, becomes, extra, adds
 	end
 
 	local wanted
@@ -6267,8 +6312,13 @@ function API.timeless_scan(p)
 		return not cur or p.replace_jewels or cur.baseName == "Timeless Jewel"
 	end
 	local perSocket = p.per_socket or 4
-	local mult = t == 5 and 20 or 1
+	local mult = (t == 5 and not poe2) and 20 or 1
 	local seedLo, seedHi = data.timelessJewelSeedMin[t] * mult, data.timelessJewelSeedMax[t] * mult
+	-- notables the seed tables cover: PoE1 lists them, PoE2 keys them by socket
+	local function covered(sid, nid)
+		if poe2 then return data.readLUT(seedLo, sid, nid, t) ~= nil end
+		return data.nodeIDList[nid] ~= nil
+	end
 	local selfVal = {}
 	local results = {}
 	for id, socket in pairs(spec.nodes) do
@@ -6278,10 +6328,12 @@ function API.timeless_scan(p)
 			and socket.nodesInRadius and socket.nodesInRadius[ri]
 			and cost and cost <= maxPath and (not wanted or wanted[id]) and socketFree(id) then
 			local notables, smallsIn, keystones = {}, 0, {}
+			local coveredAny = not poe2   -- PoE2 sockets the seed tables don't cover are skipped
 			for nid in pairs(socket.nodesInRadius[ri]) do
 				local n = spec.nodes[nid]
-				if n and not n.ascendancyName and data.nodeIDList[nid] then
+				if n and not n.ascendancyName and ((poe2 and n.type ~= "Notable") or covered(id, nid)) then
 					if n.type == "Notable" and not n.isJewelSocket then
+						coveredAny = true
 						local c = n.alloc and 0 or (n.path and #n.path or 99)
 						if n.alloc or c <= maxPick + cost then
 							if selfVal[nid] == nil then
@@ -6302,19 +6354,9 @@ function API.timeless_scan(p)
 			for seed = seedLo, seedHi, mult do
 				local score = 0
 				for _, nt in ipairs(notables) do
-					local tbl = data.readLUT(seed, nt.id, t)
-					local newVal, replaced = nil, false
-					local extra = 0
-					for _, jd in ipairs(tbl) do
-						if jd >= nAdd then
-							newVal = replacement(jd + 1 - nAdd)
-							replaced = true
-						else
-							extra = extra + addition(jd + 1)
-						end
-					end
+					local newVal, _, extra = conquest(seed, id, nt.id)
 					local own = selfVal[nt.id]
-					local total = (replaced and newVal or own) + extra
+					local total = (newVal or own) + extra
 					if nt.alloc then
 						score = score + total - own
 					else
@@ -6338,18 +6380,8 @@ function API.timeless_scan(p)
 			for _, cand in ipairs(top) do
 				local changes, picks = {}, {}
 				for _, nt in ipairs(notables) do
-					local tbl = data.readLUT(cand.seed, nt.id, t)
-					local becomes, adds, newVal, extra = nil, {}, nil, 0
-					for _, jd in ipairs(tbl) do
-						if jd >= nAdd then
-							local idx = jd + 1 - nAdd
-							newVal = replacement(idx)
-							becomes = repName[idx]
-						else
-							extra = extra + addition(jd + 1)
-							adds[#adds + 1] = addName[jd + 1]
-						end
-					end
+					local newVal, becomes, extra, adds = conquest(cand.seed, id, nt.id, true)
+					adds = adds or {}
 					local own = selfVal[nt.id]
 					local total = (newVal or own) + extra
 					local gain = nt.alloc and (total - own) or (total - nt.cost * lambda)
@@ -6379,10 +6411,10 @@ function API.timeless_scan(p)
 					if d < nearD then near, nearD = n.dn, d end
 				end
 			end
-			results[#results + 1] = { socket = id, near = near, allocated = socket.alloc or nil,
+			if coveredAny then results[#results + 1] = { socket = id, near = near, allocated = socket.alloc or nil,
 				pathCost = cost, current = cur and cur.name or nil, notablesInRadius = #notables,
 				allocatedSmallsInRadius = smallsIn, keystonesInRadius = #keystones > 0 and keystones or nil,
-				seeds = top, seedsTiedWithBest = ties }
+				seeds = top, seedsTiedWithBest = ties } end
 		end
 	end
 	table.sort(results, function(a, b) return (a.seeds[1] and a.seeds[1].score or 0) > (b.seeds[1] and b.seeds[1].score or 0) end)
@@ -6391,7 +6423,7 @@ function API.timeless_scan(p)
 	for _, h in ipairs(historicJewels(nil)) do
 		local cb = h.item.jewelData and h.item.jewelData.conqueredBy
 		local who
-		for _, info in pairs(TIMELESS) do
+		for _, info in pairs(timelessTable()) do
 			for _, w in ipairs(info.who) do
 				for line in (h.item:BuildRaw() or ""):gmatch("[^\n]+") do
 					if line:find(w, 1, true) and line:find("%d") then who = who or w end

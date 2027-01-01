@@ -78,7 +78,7 @@ for the same build and config.
 | `auto_allocate_passives` | Greedy optimiser: spends points on the notables with the best weighted gain per point, e.g. `{"FullDPS": 1, "TotalEHP": 0.5}`. Optional `targets` (e.g. `{"PhysicalMaximumHitTaken": 10000}`) are met first and never broken afterwards; also picks mastery effects, sockets planned `jewels`, and can `anoint`. `require` forces nodes (or `{node, effect}` masteries) in first, and they stay through LNS |
 | `target_report` | For each target stat: value, slack, cap and over-cap, which allocated picks hold it up, and its modifier sources; tightest first |
 | `optimize_tree` | Exact optimiser for the whole tree: `mode` dps / balanced / defence. PoB measures every node and mastery effect (on several PoB processes, `jobs`), an integer program (HiGHS) picks the best connected tree within the points, PoB recalculates it, repeat. Rebuilds an existing tree as well as filling an empty one; `targets`, `require`, `avoid`, `keep`. `keystones` tries keystones the tree doesn't have and re-optimises around each; `anoint=true` picks the amulet anoint. Reports progress, can be cancelled, and explains the result: each added or removed branch with what it is worth. `apply=false` previews without changing the build |
-| `find_timeless_jewel` | The best seed and socket for a timeless jewel (`jewel="Elegant Hubris"`, `conqueror="Cadiro"`): every seed in every free socket within `max_path` points is valued on the build, the best are checked by PoB, and the top ones get the whole tree rebuilt around them within your points, compared with the same rebuild without the jewel. Returns the notables each seed gives, a verdict and trade links (exact conqueror, or any conqueror for the same seed). Lethal Pride, Brutal Restraint, Militant Faith, Elegant Hubris, Heroic Tragedy |
+| `find_timeless_jewel` | The best seed and socket for a timeless jewel (`jewel="Elegant Hubris"`, `conqueror="Cadiro"`): every seed in every free socket within `max_path` points is valued on the build, the best are checked by PoB, and the top ones get the whole tree rebuilt around them within your points, compared with the same rebuild without the jewel. Returns the notables each seed gives, a verdict and trade links (exact conqueror, or any conqueror for the same seed). PoE1: Lethal Pride, Brutal Restraint, Militant Faith, Elegant Hubris, Heroic Tragedy. PoE2: Heroic Tragedy, Undying Hate |
 | `plan_leveling` | Leveling trees (e.g. levels 30/50/70/90) built from the final tree. Default `method="nested"`: the exact optimiser picks the best tree for each level's points, each stage contains the one before (no respec), masteries included. `method="greedy"` is the older quick planner |
 | `list_tree_specs` | The build's passive tree specs (final tree, leveling trees) |
 | `import_character` | Import a character from a public pathofexile.com profile, or a saved character JSON |
@@ -185,9 +185,14 @@ left out if you only play one game. The same tools work on PoE2 builds, with the
   `plan_leveling` choose the picks themselves, and weapon-set passives are left alone.
 - Prices are in exalted orbs (with divine and chaos), `budget_upgrades` budgets in exalted by
   default, and trade links open the PoE2 trade site.
-- Not available for PoE2: `find_timeless_jewel` and `list_cluster_jewel_options` (PoB for PoE2
-  has no seed data or cluster jewels), and `import_character` and the ladder tools (PoE2
-  characters can only be read with a pathofexile.com login, and there is no public PoE2 ladder).
+- `find_timeless_jewel` and `equip_timeless` cover PoE2's Heroic Tragedy (Vorana, Medved,
+  Olroth) and Undying Hate (Amanamu, Kulemak, Kurgal, Tecrod, Ulaman), using PoB for PoE2's seed
+  tables. Timeless Jewel calculations by [FrZRyZe](https://github.com/FrZRyZe/poe2-timeless-jewels):
+  their write-up of how the game rolls the conquered notables is what these tables follow, and
+  the tests check PoB's tables against their worked example.
+- Not available for PoE2: `list_cluster_jewel_options` (PoB for PoE2 has no cluster jewels), and
+  `import_character` and the ladder tools (PoE2 characters can only be read with a
+  pathofexile.com login, and there is no public PoE2 ladder).
 
 ## Example prompts
 
@@ -364,6 +369,8 @@ and weekly against the latest PoB, so a league update that breaks something show
 - PoE2 support covers what PoB for PoE2 models; see [Path of Exile 2](#path-of-exile-2) for
   the tools that are PoE1 only.
 - No character import from the PoE website (load a build code or XML instead).
+- Undying Hate's desecrated "becomes" mods, which are specific to a real jewel, aren't part of
+  `find_timeless_jewel`'s search.
 - Glorious Vanity isn't supported by `find_timeless_jewel` yet (its passives roll values per seed); `equip_timeless` can still equip one by seed
   with `equip_item`.
 - `create_rare` with free-text `mods` only warns about mods that can't roll (or errors with

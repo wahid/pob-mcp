@@ -276,8 +276,9 @@ class Edit(BaseModel):
         "reset_tree: wipe the passive tree; keep (default ['ascendancy', 'keystones', 'jewels']) "
         "re-allocates those picks with their paths (jewels = sockets holding jewels and the "
         "cluster jewel notables). Mastery choices are cleared. "
-        "equip_timeless: name (Lethal Pride, Brutal Restraint, Glorious Vanity, Elegant Hubris, "
-        "Militant Faith) + seed (the number on the jewel) + conqueror (e.g. 'Kaom') + slot "
+        "equip_timeless: name (PoE1: Lethal Pride, Brutal Restraint, Glorious Vanity, Elegant Hubris, "
+        "Militant Faith, Heroic Tragedy; PoE2: Heroic Tragedy, Undying Hate) + seed (the number on "
+        "the jewel) + conqueror (e.g. 'Kaom', 'Olroth', 'Kulemak') + slot "
         "('Jewel <node id>') or node (an allocated jewel socket). "
         "equip_item: slot + item_text (pasted item). unequip_slot: slot. "
         "CONFIG  set_config: var + value (see list_config_options). add_custom_mod: mod."
@@ -1277,7 +1278,8 @@ def list_tree_specs() -> dict:
 
 @mcp.tool()
 async def find_timeless_jewel(
-    jewel: Literal["Elegant Hubris", "Lethal Pride", "Brutal Restraint", "Militant Faith", "Heroic Tragedy"],
+    jewel: Literal["Elegant Hubris", "Lethal Pride", "Brutal Restraint", "Militant Faith", "Heroic Tragedy",
+                   "Undying Hate"],
     conqueror: str,
     mode: Literal["dps", "balanced", "defence"] = "balanced",
     weights: dict[str, float] | None = None,
@@ -1294,7 +1296,10 @@ async def find_timeless_jewel(
     ctx: Context | None = None,
 ) -> dict:
     """Find the best seed and socket for a timeless jewel, e.g. jewel="Elegant Hubris",
-    conqueror="Cadiro".
+    conqueror="Cadiro". Path of Exile 1: Elegant Hubris, Lethal Pride, Brutal Restraint, Militant
+    Faith, Heroic Tragedy (Vorana, Uhtred, Medved). Path of Exile 2: Heroic Tragedy (Vorana,
+    Medved, Olroth) and Undying Hate (Amanamu, Kulemak, Kurgal, Tecrod, Ulaman). The loaded
+    build's game decides which.
 
     Every seed of the jewel is tried in every jewel socket that is allocated or within
     `max_path` points of the tree (or only `sockets`, by node id). The scan values what each seed
@@ -1311,7 +1316,6 @@ async def find_timeless_jewel(
     finds the same seed with any conqueror. With apply=true the best result (the rebuilt tree
     when rebuild >= 1) is put in the build; undo_last_change reverts it. Glorious Vanity is not
     supported yet. Takes a few minutes with rebuild, reports progress and can be cancelled."""
-    _only_poe1("The timeless jewel finder", "needs seed data that Path of Building for PoE2 doesn't include yet")
     from .timeless import find
 
     e = _engine()

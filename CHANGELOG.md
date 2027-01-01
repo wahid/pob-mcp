@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `find_timeless_jewel` and `equip_timeless` work on Path of Exile 2 builds: Heroic Tragedy
+  (Vorana, Medved, Olroth) and Undying Hate (Amanamu, Kulemak, Kurgal, Tecrod, Ulaman), from
+  PoB for PoE2's seed tables, with trade links on the PoE2 trade site. Timeless Jewel
+  calculations by [FrZRyZe](https://github.com/FrZRyZe/poe2-timeless-jewels); a test checks
+  PoB's tables against their worked example.
+- The PoE2 test fixture uses Elemental Penetration (PoB for PoE2 renamed Lightning Penetration).
+
 ## 0.6.0
 
 Path of Exile 2 support, using [PoB for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2).

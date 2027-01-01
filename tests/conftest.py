@@ -72,7 +72,7 @@ def stormweaver(engine2):
         {"op": "set_ascendancy", "ascendancy": "Stormweaver"},
         {"op": "set_level", "level": 90},
         {"op": "create_socket_group", "set_main": True,
-         "gems": ["Spark", "Lightning Penetration", "Controlled Destruction"]},
+         "gems": ["Spark", "Elemental Penetration", "Controlled Destruction"]},
         {"op": "equip_unique", "name": "Ventor's Gamble", "slot": "Ring 1"},
     ]})
     return engine2

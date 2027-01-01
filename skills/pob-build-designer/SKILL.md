@@ -25,7 +25,7 @@ PoE2 build treat their benchmarks and named items as PoE1 examples and read ever
 from the tools. PoE2 differences that matter while building: points are level − 1 + 24;
 attribute nodes need a choice (`set_attribute`, or `attribute` on `allocate_node`, and the
 optimiser picks them); weapon-set passives are separate per set; prices are in exalted orbs;
-there are no cluster or timeless jewels to plan around.
+there are no cluster jewels, and the timeless jewels are Heroic Tragedy and Undying Hate.
 
 ## Reference files (read when the step needs them)
 
